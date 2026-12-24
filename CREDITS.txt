@@ -1,0 +1,26 @@
+Battlefields and title scenery
+Rendered for this project in Blender from Poly Haven models, textures and sky (CC0, https://polyhaven.com).
+
+Sounds
+Card, dice, chip, coin, page and blade sounds by Kenney (https://kenney.nl). Bells, gongs, hits and paper from "100 CC0 SFX" by rubberduck on https://opengameart.org. All CC0.
+
+Interface icons
+From https://game-icons.net, CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/). Colors changed.
+Lorc: crown, cog, tombstone, portal, scroll
+Delapouite: fire spell cast, house, exit door
+Faithtoken: card pick
+
+Mana and tap symbols
+From the Mana project by Andrew Gioia (https://github.com/andrewgioia/mana). The font is SIL OFL 1.1.
+The symbols themselves are copyright Wizards of the Coast.
+
+Card back
+Supplied by the project owner. The Magic: The Gathering card back is copyright Wizards of the Coast.
+
+Philosopher and Crimson Text typefaces
+SIL Open Font License 1.1. See assets/ui/OFL-Philosopher.txt and assets/ui/OFL-CrimsonText.txt.
+
+This is an unofficial fan project. It is not affiliated with or endorsed by Wizards of the Coast.
+
+Card details and downloaded card pictures
+From https://scryfall.com, fetched by each player's own copy of the game. Card pictures are copyright Wizards of the Coast. Scryfall is not affiliated with this project.

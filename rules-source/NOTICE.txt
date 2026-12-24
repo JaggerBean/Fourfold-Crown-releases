@@ -1,0 +1,7 @@
+The files in this folder play the rules of the game. They run as their own program beside the game window.
+
+forge.jar and res are Forge 2.0.16, unchanged apart from leaving out parts the game doesn't use. Forge is licensed GPL-3.0 (see LICENSE.txt). Its source is at https://github.com/Card-Forge/forge/tree/forge-2.0.16
+table.jar connects Forge to the game window. It is also licensed GPL-3.0, and its source and build script are in the source folder here.
+java is a cut-down OpenJDK runtime, licensed GPL-2.0 with the Classpath Exception (see java/legal). Its source is at https://github.com/openjdk
+
+If you give this folder to someone else, keep these notes with it and pass on the source as well.

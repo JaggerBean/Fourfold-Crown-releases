@@ -1,0 +1,302 @@
+package table;
+
+import com.google.common.eventbus.Subscribe;
+import forge.LobbyPlayer;
+import forge.ai.LobbyPlayerAi;
+import forge.card.CardDb;
+import forge.deck.Deck;
+import forge.deck.DeckSection;
+import forge.deck.io.DeckSerializer;
+import forge.game.Game;
+import forge.game.GameEndReason;
+import forge.game.GameState;
+import forge.game.GameType;
+import forge.game.event.*;
+import forge.game.phase.PhaseType;
+import forge.game.player.RegisteredPlayer;
+import forge.gamemodes.match.HostedMatch;
+import forge.gui.GuiBase;
+import forge.GuiDesktop;
+import forge.gui.interfaces.IGuiGame;
+import forge.item.PaperCard;
+import forge.localinstance.properties.ForgeConstants;
+import forge.localinstance.skin.FSkinProp;
+import forge.localinstance.skin.ISkinImage;
+import forge.localinstance.properties.ForgePreferences.FPref;
+import forge.model.FModel;
+import forge.player.GamePlayerUtil;
+import forge.player.LobbyPlayerHuman;
+
+import java.io.*;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.*;
+
+/**
+ * Runs one Commander game on Forge and talks to the game window over a local socket.
+ * Each line in is tab separated. Each line out is one JSON object.
+ */
+public final class Table {
+    private static BufferedWriter out;
+    static final List<Seat> seats = new ArrayList<>();
+    static HostedMatch match;
+    static volatile float speed = 1;
+    static volatile boolean over;
+    private static boolean dev;
+
+    static synchronized void send(int seat, String kind, String body) {
+        try {
+            out.write("{\"seat\":" + seat + ",\"kind\":\"" + kind + "\"" + (body.isEmpty() ? "" : "," + body) + "}\n");
+            out.flush();
+        } catch (IOException gone) {
+            System.exit(0);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        // The window hands over a port and a password, so nothing else on this computer can join in.
+        Socket socket = new Socket("127.0.0.1", Integer.parseInt(args[0]));
+        socket.setTcpNoDelay(true);
+        out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), 1 << 16);
+        out.write(args[1] + "\n");
+        out.flush();
+        String home = new File(args[2]).getAbsolutePath().replace(File.separatorChar, '/') + "/";
+        dev = args.length > 3 && args[3].equals("dev");
+        // Forge keeps its settings in this folder, not among the player's own files.
+        try (FileWriter profile = new FileWriter(home + "forge.profile.properties")) {
+            profile.write("userDir=" + home + "data/\ncacheDir=" + home + "data/cache/\n");
+        }
+        PrintStream log = new PrintStream(new FileOutputStream(home + "engine.log"), true, StandardCharsets.UTF_8);
+        System.setOut(log);
+        System.setErr(log);
+        GuiBase.setInterface(new GuiDesktop() {
+            @Override public String getAssetsDir() { return home; }
+            @Override public void showBugReportDialog(String title, String text, boolean exit) {
+                for (Seat s : seats) send(s.number, "notice", "\"text\":" + Look.q("The rules engine hit an error. If the game stops responding, leave the table and start again."));
+            }
+            // Trophies would need Forge's own artwork.
+            @Override public ISkinImage createLayeredImage(PaperCard card, FSkinProp background, String overlay, float opacity) { return null; }
+        });
+        FModel.initialize(null, p -> {
+            p.setPref(FPref.LOAD_CARD_SCRIPTS_LAZILY, true);
+            p.setPref(FPref.UI_LANGUAGE, "en-US");
+            p.setPref(FPref.PLAYER_NAME, "Player");
+            for (FPref off : new FPref[]{FPref.UI_ENABLE_SOUNDS, FPref.UI_ENABLE_MUSIC, FPref.UI_RECORD_REPLAYS, FPref.UI_SELECT_FROM_CARD_DISPLAYS,
+                FPref.UI_DETAILED_SPELLDESC_IN_PROMPT, FPref.YIELD_AUTO_PASS_NO_ACTIONS, FPref.UI_ANTE, FPref.UI_RANDOM_FOIL}) p.setPref(off, false);
+            for (FPref on : new FPref[]{FPref.UI_SHOW_ACTIONABLE_HIGHLIGHTS, FPref.UI_SHOW_AUTOTAP_PREVIEW, FPref.YIELD_SKIP_PHASE_DELAY, FPref.YIELD_SKIP_RESOLVE_DELAY}) p.setPref(on, true);
+            p.setPref(FPref.UI_MATCHES_PER_GAME, "1");
+            p.setPref(FPref.YIELD_AVAILABLE_ACTIONS_BUDGET_MS, "1500");
+            return null;
+        });
+        send(0, "ready", "");
+        BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+        List<RegisteredPlayer> players = new ArrayList<>();
+        Map<RegisteredPlayer, IGuiGame> screens = new HashMap<>();
+        Deck deck = null;
+        Set<String> names = new HashSet<>();
+        String line;
+        try {
+            while ((line = in.readLine()) != null) {
+                String[] w = line.split("\t", -1);
+                switch (w[0]) {
+                    case "quit" -> System.exit(0);
+                    case "speed" -> {
+                        speed = Float.parseFloat(w[1]);
+                        // Computer players think harder at normal speed. The fast settings skip the deep search.
+                        think(!light && speed < 1.5f);
+                    }
+                    // A shared server has no processor to spare for deep thought.
+                    case "light" -> {
+                        light = true;
+                        think(false);
+                    }
+                    // player <human|ai> <name>, then its cards
+                    case "player" -> {
+                        deck = new Deck(w[2]);
+                        String name = w[2];
+                        for (int n = 2; !names.add(name); n++) name = w[2] + " " + n;
+                        LobbyPlayer who = w[1].equals("human") ? new LobbyPlayerHuman(name) : GamePlayerUtil.createAiPlayer(name, 0);
+                        final Deck cards = deck;
+                        pending.add(new Object[]{who, cards});
+                    }
+                    case "precon" -> {
+                        Deck made = DeckSerializer.fromFile(new File(ForgeConstants.RES_DIR + "quest/commanderprecons/" + new File(w[1]).getName()));
+                        for (var part : made) deck.putSection(part.getKey(), part.getValue());
+                    }
+                    // card <quantity> <commanders among them> <name> <set> <number>
+                    case "card" -> {
+                        int quantity = Integer.parseInt(w[1]), leaders = Integer.parseInt(w[2]);
+                        PaperCard card = find(w[3], w[4], w[5]);
+                        if (card == null) send(0, "missing", "\"player\":" + pending.size() + ",\"name\":" + Look.q(w[3]));
+                        else {
+                            if (leaders > 0) deck.getOrCreate(DeckSection.Commander).add(card, leaders);
+                            if (quantity > leaders) deck.getMain().add(card, quantity - leaders);
+                        }
+                    }
+                    case "begin" -> {
+                        for (Object[] p : pending) {
+                            RegisteredPlayer r = RegisteredPlayer.forCommander((Deck) p[1]);
+                            r.setPlayer((LobbyPlayer) p[0]);
+                            players.add(r);
+                            if (p[0] instanceof LobbyPlayerHuman) {
+                                Seat seat = new Seat(seats.size() + 1);
+                                seats.add(seat);
+                                screens.put(r, seat);
+                            }
+                        }
+                        match = new HostedMatch();
+                        match.setStartGameHook(() -> match.getGame().subscribeToEvents(new Pace()));
+                        match.setEndGameHook(() -> {
+                            over = true;
+                            for (Seat s : seats) s.now();
+                        });
+                        FModel.getPreferences().setPref(FPref.UI_UNDO_MODE, seats.size() > 1 ? ForgeConstants.UNDO_MODE_SINGLE : ForgeConstants.UNDO_MODE_FREE);
+                        watchLeavers();
+                        match.startMatch(GameType.Commander, EnumSet.of(GameType.Commander), players, screens);
+                    }
+                    // Test runs only: replaces the whole board with a written-out position.
+                    case "setup" -> {
+                        if (dev) {
+                            Board state = new Board();
+                            state.parse(Arrays.asList(w[1].split("\\|\\|")));
+                            seats.get(0).inTurn(() -> {
+                                // Forge's own setup tool trips over a few cards in the players' decks. Say so instead of stalling.
+                                try {
+                                    state.applyGameOnThread(match.getGame());
+                                    send(1, "fx", "\"type\":\"setup\"");
+                                } catch (RuntimeException e) {
+                                    e.printStackTrace();
+                                    send(1, "notice", "\"text\":\"BOARD FAILED\"");
+                                }
+                            });
+                        }
+                    }
+                    default -> {
+                        int seat = Integer.parseInt(w[0]);
+                        if (seat > 0 && seat <= seats.size()) seats.get(seat - 1).receive(w);
+                    }
+                }
+            }
+        } catch (IOException closed) {
+            // The window has gone, so the game goes with it.
+        }
+        System.exit(0);
+    }
+
+    /** People who have given up. Each is taken out only while the game stands still, never in the middle of something. */
+    static final Queue<Seat> leaving = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    private static void settle() {
+        for (Seat s = leaving.poll(); s != null; s = leaving.poll()) s.giveUp();
+    }
+
+    private static void watchLeavers() {
+        Thread t = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (leaving.isEmpty()) continue;
+                for (Seat s : seats) if (s.stopped()) {
+                    s.inTurn(() -> {
+                        if (s.stopped()) settle();
+                    });
+                    break;
+                }
+            }
+        }, "Leavers");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static final class Board extends GameState {
+        @Override public void applyGameOnThread(Game game) { super.applyGameOnThread(game); }
+    }
+
+    private static boolean light;
+
+    private static void think(boolean hard) {
+        FModel.getPreferences().setPref(FPref.MATCH_AI_FLAT_MONTE_CARLO, hard);
+        if (match != null && match.getGame() != null) match.getGame().AI_FLAT_MONTE_CARLO = hard;
+    }
+
+    private static final List<Object[]> pending = new ArrayList<>();
+    private static Map<String, String> plain;
+
+    /** The printing asked for, any printing of that name, or a card whose name differs only in accents and punctuation. */
+    static PaperCard find(String name, String set, String number) {
+        String front = name.contains(" // ") ? name.split(" // ")[0] : name;
+        for (String title : new String[]{name, front}) {
+            FModel.getMagicDb().attemptToLoadCard(title);
+            CardDb db = FModel.getMagicDb().getCommonCards();
+            PaperCard card = null;
+            if (!set.isEmpty() && !number.isEmpty()) card = db.getCard(title, set.toUpperCase(), number);
+            if (card == null) card = db.getCard(title);
+            if (card == null) card = FModel.getMagicDb().getVariantCards().getCard(title);
+            if (card != null) return card;
+        }
+        return null;
+    }
+
+    /** Slows the game down enough to follow. It runs on the game's own thread, so everything waits with it. */
+    static final class Pace {
+        private boolean hurt;
+
+        private void hold(int ms) {
+            for (Seat s : seats) s.now();
+            // Clicks also raise events. Only the game itself should wait.
+            if (Thread.currentThread().getName().startsWith("Game") && speed < 50) {
+                try {
+                    Thread.sleep((long) (ms / speed));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        private void all(String type, String body) {
+            for (Seat s : seats) send(s.number, "fx", "\"type\":\"" + type + "\"" + (body.isEmpty() ? "" : "," + body));
+        }
+
+        @Subscribe
+        public void receive(GameEvent event) {
+            try {
+                if (event instanceof GameEventSpellAbilityCast e) {
+                    boolean own = e.sa().getHostCard() != null && e.si() != null && !e.si().isAbility();
+                    hold(own ? 950 : 800);
+                } else if (event instanceof GameEventSpellResolved e) {
+                    if (e.hasFizzled()) all("fizzle", "\"name\":" + Look.q(e.spell().getHostCard().getCurrentState().getName()));
+                    hold(260);
+                } else if (event instanceof GameEventLandPlayed) hold(420);
+                else if (event instanceof GameEventAttackersDeclared e) {
+                    if (!e.attackersMap().isEmpty()) hold(750);
+                } else if (event instanceof GameEventBlockersDeclared e) {
+                    if (e.blockers().values().stream().anyMatch(b -> !b.isEmpty())) hold(750);
+                } else if (event instanceof GameEventCardDamaged e) {
+                    hurt = true;
+                    all("hurt", "\"card\":" + Look.id(e.card()) + ",\"from\":" + Look.id(e.source()) + ",\"amount\":" + e.amount());
+                } else if (event instanceof GameEventPlayerDamaged e) {
+                    hurt = true;
+                    all("hurt", "\"player\":" + Look.id(e.target()) + ",\"from\":" + Look.id(e.source()) + ",\"amount\":" + e.amount() + ",\"combat\":" + e.combat());
+                } else if (event instanceof GameEventRollDie e) all("die", "\"sides\":" + e.sides() + ",\"result\":" + e.result());
+                else if (event instanceof GameEventFlipCoin e) {
+                    if (!e.startingToss()) all("coin", "\"heads\":" + e.heads());
+                } else if (event instanceof GameEventTurnBegan) hold(850);
+                else if (event instanceof GameEventTurnPhase e) {
+                    if (e.phase() == PhaseType.UPKEEP || e.phase() == PhaseType.DRAW || e.phase() == PhaseType.MAIN1 || e.phase() == PhaseType.MAIN2 || e.phase() == PhaseType.END_OF_TURN) hold(110);
+                } else if (event instanceof GameEventPlayerPriority) {
+                    if (Thread.currentThread().getName().startsWith("Game")) settle();
+                    if (hurt) {
+                        hurt = false;
+                        hold(520);
+                    }
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
+            }
+        }
+    }
+}
