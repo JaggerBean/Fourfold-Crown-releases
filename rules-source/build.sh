@@ -10,7 +10,7 @@ jar=$(ls "$forge"/forge-gui-desktop-*-jar-with-dependencies.jar)
 export PATH="${JDK:+$JDK/bin:}$PATH"
 javac --release 17 -Xlint:none -cp "$(win "$jar")" -d "$(win "$tmp")" "$here"/src/table/*.java
 jar --create --file "$(win "$out/table.jar")" -C "$(win "$tmp")" .
-rm -rf "$out/source"; mkdir -p "$out/source"; cp -r "$here/src" "$here/build.sh" "$out/source/"; cp "$here/NOTICE.txt" "$out/NOTICE.txt"
+rm -rf "$out/source"; mkdir -p "$out/source"; cp -r "$here/src" "$here/build.sh" "$out/source/"; cp "$here/NOTICE.txt" "$here/brackets.txt" "$out/"; cp "$here/brackets.txt" "$out/source/"
 list() { java -Djava.awt.headless=true -cp "$(win "$out/table.jar")$([ -n "$WINDIR" ] && echo ';' || echo ':')$(win "$out/forge.jar")" table.Index "$(win "$out")"; rm -rf "$out/data" "$out/engine.log" "$out/forge.profile.properties"; }
 [ "$3" = quick ] && exit 0
 cp "$jar" "$out/forge.jar"

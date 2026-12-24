@@ -14,7 +14,7 @@ import java.util.*;
 /**
  * Lists every card with what a deck check needs, one per line: plain name, name, type, mana value, color identity, how many a deck may hold, flags, partners,
  * and the usual name when this is another one for the same card.
- * Flags: L can lead a deck, B is banned in Commander. Run while building: java table.Index RULES_DIR
+ * Flags: L can lead a deck, B is banned in Commander. For brackets: G game changer, F fast mana, D denies everyone's lands, T takes an extra turn. Run while building: java table.Index RULES_DIR
  */
 public final class Index {
     /** Lower case without accents, punctuation or a second face, so small differences in spelling don't matter. */
@@ -31,6 +31,15 @@ public final class Index {
         Set<String> banned = new HashSet<>();
         for (String line : Files.readAllLines(Path.of(home, "res/formats/Casual/Commander.txt"), StandardCharsets.UTF_8))
             if (line.startsWith("Banned:")) for (String name : line.substring(7).split(";")) banned.add(name.trim());
+        // What counts toward a deck's bracket changes a few times a year, so it has a file of its own.
+        Map<String, Set<String>> counts = new HashMap<>();
+        for (String line : Files.readAllLines(Path.of(home, "brackets.txt"), StandardCharsets.UTF_8)) if (!line.startsWith("#") && line.contains(":")) {
+            Set<String> those = new HashSet<>();
+            for (String name : line.substring(line.indexOf(':') + 1).split(";")) those.add(plain(name));
+            counts.put(line.substring(0, line.indexOf(':')), those);
+        }
+        for (var those : counts.values()) for (String name : those) if (FModel.getMagicDb().getCommonCards().getUniqueCards().stream().noneMatch(c -> plain(c.getName()).equals(name))) screen.println("Not a card Forge knows: " + name);
+        banned.removeIf(name -> counts.get("Unbanned").contains(plain(name)));
         var kind = CardRules.class.getDeclaredField("partnerType");
         kind.setAccessible(true);
         // A card's own name always wins over another card that is sometimes printed under it.
@@ -54,6 +63,7 @@ public final class Index {
             if (r.isDoctor()) partners.add("doctor");
             if (r.hasKeyword("Doctor's companion")) partners.add("companion");
             String flags = (r.canBeCommander() || r.canBeBackground() ? "L" : "") + (banned.contains(card.getName()) ? "B" : "");
+            for (String[] f : new String[][]{{"Game changers", "G"}, {"Fast mana", "F"}, {"Land denial", "D"}, {"Extra turns", "T"}}) if (counts.get(f[0]).contains(plain(card.getName()))) flags += f[1];
             // Some printings carry another name, which counts too.
             Set<String> called = new LinkedHashSet<>(List.of(card.getName()));
             called.addAll(names.getOrDefault(r, Set.of()));

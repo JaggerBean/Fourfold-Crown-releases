@@ -81,7 +81,7 @@ public final class Table {
         GuiBase.setInterface(new GuiDesktop() {
             @Override public String getAssetsDir() { return home; }
             @Override public void showBugReportDialog(String title, String text, boolean exit) {
-                for (Seat s : seats) send(s.number, "notice", "\"text\":" + Look.q("Something went wrong in this match. If it stops responding, leave the table and start again."));
+                for (Seat s : seats) if (!s.empty()) send(s.number, "notice", "\"text\":" + Look.q("Something went wrong in this match. If it stops responding, leave the table and start again."));
             }
             // Trophies would need Forge's own artwork.
             @Override public ISkinImage createLayeredImage(PaperCard card, FSkinProp background, String overlay, float opacity) { return null; }
@@ -149,11 +149,11 @@ public final class Table {
                             RegisteredPlayer r = RegisteredPlayer.forCommander((Deck) p[1]);
                             r.setPlayer((LobbyPlayer) p[0]);
                             players.add(r);
-                            if (p[0] instanceof LobbyPlayerHuman) {
-                                Seat seat = new Seat(seats.size() + 1);
-                                seats.add(seat);
-                                screens.put(r, seat);
-                            }
+                            // Computers have a seat too, so a person can take it over later.
+                            boolean person = p[0] instanceof LobbyPlayerHuman;
+                            Seat seat = new Seat(seats.size() + 1, ((LobbyPlayer) p[0]).getName(), !person);
+                            seats.add(seat);
+                            if (person) screens.put(r, seat);
                         }
                         match = new HostedMatch();
                         match.setStartGameHook(() -> match.getGame().subscribeToEvents(new Pace()));
@@ -161,10 +161,19 @@ public final class Table {
                             over = true;
                             for (Seat s : seats) s.now();
                         });
-                        FModel.getPreferences().setPref(FPref.UI_UNDO_MODE, seats.size() > 1 ? ForgeConstants.UNDO_MODE_SINGLE : ForgeConstants.UNDO_MODE_FREE);
+                        company();
                         watchLeavers();
                         match.startMatch(GameType.Commander, EnumSet.of(GameType.Commander), players, screens);
                     }
+                    // combo <id> <cards> <kinds of cards> <what it makes> <details>, at any time
+                    case "combo" -> {
+                        try {
+                            combos.add(w);
+                        } catch (RuntimeException odd) {
+                            odd.printStackTrace();
+                        }
+                    }
+                    case "cost" -> { if (dev) System.err.println("REWIND " + rewind.cost()); }
                     // Test runs only: replaces the whole board with a written-out position.
                     case "setup" -> {
                         if (dev) {
@@ -199,6 +208,14 @@ public final class Table {
     }
 
     static final Story story = new Story();
+    static final Rewind rewind = new Rewind();
+    static final Combos combos = new Combos();
+
+    /** With other people around, only the last step can be taken back without asking. */
+    static void company() {
+        long people = seats.stream().filter(s -> !s.empty()).count();
+        FModel.getPreferences().setPref(FPref.UI_UNDO_MODE, people > 1 ? ForgeConstants.UNDO_MODE_SINGLE : ForgeConstants.UNDO_MODE_FREE);
+    }
 
     /** Tells everyone else at the table that this person has started or stopped deciding. */
     static void others(Seat me) {
@@ -208,8 +225,41 @@ public final class Table {
     /** People who have given up. Each is taken out only while the game stands still, never in the middle of something. */
     static final Queue<Seat> leaving = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
+    /** People and computers taking over from each other. That can also happen while the game waits for an answer. */
+    static final Queue<Runnable> swaps = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    private static java.util.concurrent.ThreadPoolExecutor workers;
+
+    /** Tapping for mana runs beside a prompt, on a thread of its own. Nothing else may touch the game until that is done. */
+    static boolean quiet() {
+        try {
+            if (workers == null) {
+                var pool = forge.util.ThreadUtil.class.getDeclaredField("gameThreadPool");
+                pool.setAccessible(true);
+                workers = (java.util.concurrent.ThreadPoolExecutor) pool.get(null);
+            }
+            return workers.getActiveCount() < 2;
+        } catch (ReflectiveOperationException | ClassCastException e) {
+            return true;
+        }
+    }
+
     private static void settle() {
-        for (Seat s = leaving.poll(); s != null; s = leaving.poll()) s.giveUp();
+        for (Seat s = leaving.poll(); s != null; s = leaving.poll()) {
+            s.giveUp();
+            rewind.forget();
+        }
+        swap();
+    }
+
+    static void swap() {
+        for (Runnable r = swaps.poll(); r != null; r = swaps.poll()) {
+            try {
+                r.run();
+            } catch (RuntimeException odd) {
+                odd.printStackTrace();
+            }
+        }
     }
 
     private static void watchLeavers() {
@@ -220,13 +270,19 @@ public final class Table {
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (leaving.isEmpty()) continue;
+                rewind.check();
+                if (rewind.due()) for (Seat s : seats) s.stepAside();
+                for (Seat s : seats) if (s.empty() && s.stopped()) s.inTurn(s::letGo);
+                if (leaving.isEmpty() && swaps.isEmpty()) continue;
+                boolean still = false;
                 for (Seat s : seats) if (s.stopped()) {
                     s.inTurn(() -> {
                         if (s.stopped()) settle();
                     });
+                    still = true;
                     break;
                 }
+                if (!still) for (Seat s : seats) s.nudge();
             }
         }, "Leavers");
         t.setDaemon(true);
@@ -293,13 +349,14 @@ public final class Table {
         }
 
         private void all(String type, String body) {
-            for (Seat s : seats) send(s.number, "fx", "\"type\":\"" + type + "\"" + (body.isEmpty() ? "" : "," + body));
+            for (Seat s : seats) if (!s.empty()) send(s.number, "fx", "\"type\":\"" + type + "\"" + (body.isEmpty() ? "" : "," + body));
         }
 
         @Subscribe
         public void receive(GameEvent event) {
             try {
                 story.hear(event);
+                rewind.hear(event);
                 if (event instanceof GameEventSpellAbilityCast e) {
                     boolean own = e.sa().getHostCard() != null && e.si() != null && !e.si().isAbility();
                     hold(own ? 950 : 800);
@@ -324,8 +381,16 @@ public final class Table {
                 else if (event instanceof GameEventTurnPhase e) {
                     if (e.phase() == PhaseType.UPKEEP || e.phase() == PhaseType.DRAW || e.phase() == PhaseType.MAIN1 || e.phase() == PhaseType.MAIN2 || e.phase() == PhaseType.END_OF_TURN) hold(110);
                 } else if (event instanceof GameEventPlayerPriority) {
-                    if (Thread.currentThread().getName().startsWith("Game")) settle();
-                    if (match.getGame() != null && match.getGame().getView() != null) story.pause(match.getGame().getView().getPlayers());
+                    boolean own = Thread.currentThread().getName().startsWith("Game");
+                    if (own) settle();
+                    if (match.getGame() != null && match.getGame().getView() != null) {
+                        story.pause(match.getGame().getView().getPlayers());
+                        if (own) {
+                            rewind.pause(match.getGame());
+                            // Everyone gets a moment to read it before play goes on.
+                            if (combos.check(match.getGame())) hold(1800);
+                        }
+                    }
                     if (hurt) {
                         hurt = false;
                         hold(520);

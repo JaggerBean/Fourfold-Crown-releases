@@ -300,6 +300,6 @@ final class Look {
         StringJoiner deciding = new StringJoiner(",", "[", "]");
         for (Seat s : Table.seats) if (s.asking()) deciding.add(Integer.toString(s.who()));
         return "\"turn\":" + g.getTurn() + ",\"step\":" + step(g.getPhase()) + ",\"active\":" + id(g.getPlayerTurn()) + ",\"me\":" + id(me) + ",\"top\":" + top + ",\"top_owner\":" + topOwner
-            + ",\"over\":" + (Table.over || g.isGameOver()) + ",\"winner\":" + winner + ",\"day\":" + q(seat.getDayTime()) + ",\"priority\":" + waiting + ",\"casting\":" + casting + ",\"attacks\":" + fights + ",\"players\":" + players + ",\"deciding\":" + deciding + ",\"log\":" + Table.story.json(60);
+            + ",\"over\":" + (Table.over || g.isGameOver()) + ",\"winner\":" + winner + ",\"day\":" + q(seat.getDayTime()) + ",\"priority\":" + waiting + ",\"casting\":" + casting + ",\"attacks\":" + fights + ",\"players\":" + players + ",\"deciding\":" + deciding + ",\"log\":" + Table.story.json(60) + Table.rewind.json() + Table.combos.json(id(me), known);
     }
 }

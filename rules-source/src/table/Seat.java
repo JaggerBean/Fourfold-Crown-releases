@@ -18,11 +18,14 @@ import forge.game.spellability.SpellAbility;
 import forge.game.spellability.SpellAbilityView;
 import forge.game.spellability.StackItemView;
 import forge.game.zone.ZoneType;
+import forge.gui.control.FControlGameEventHandler;
 import forge.gamemodes.match.AbstractGuiGame;
 import forge.gamemodes.match.Selection;
 import forge.gamemodes.match.input.*;
 import forge.item.PaperCard;
 import forge.localinstance.skin.FSkinProp;
+import forge.player.GamePlayerUtil;
+import forge.player.LobbyPlayerHuman;
 import forge.player.PlayerControllerHuman;
 import forge.player.PlayerZoneUpdate;
 import forge.trackable.TrackableCollection;
@@ -70,7 +73,20 @@ final class Seat extends AbstractGuiGame {
     /** The card that was refused for want of mana. Playing it again goes ahead. */
     private int shortOf;
 
-    Seat(int number) { this.number = number; }
+    /** The name everyone sees. Someone who takes over a computer's seat brings their own. */
+    private volatile String name;
+    /** The connection dropped, so this person can't answer right now. */
+    private volatile boolean away;
+    /** Who makes the decisions: the person, or the computer that stands in for them. */
+    private boolean person;
+    private PlayerControllerAi brain;
+
+    Seat(int number, String name, boolean computer) {
+        this.number = number;
+        this.name = name;
+        gone = computer;
+        person = !computer;
+    }
 
     private static ThreadFactory quiet(String name) {
         return r -> {
@@ -81,6 +97,130 @@ final class Seat extends AbstractGuiGame {
     }
 
     private PlayerControllerHuman hand() { return (PlayerControllerHuman) getGameController(); }
+
+    // ------------------------------------------------------------ People and computers taking over from each other
+
+    /** Nobody is sitting here, so a computer plays or the seat is out. */
+    boolean empty() { return gone; }
+    String name() { return name; }
+    /** Has a say in what the whole table does. */
+    boolean votes() { return !gone && !away && !out && me != null && !me.getHasLost(); }
+    void say(String text) { if (!gone) Table.send(number, "notice", "\"text\":" + Look.q(text)); }
+
+    private Player body() { return Table.match.getGame().getRegisteredPlayers().get(number - 1); }
+
+    /** Hands the seat to a computer. Runs only while the game stands still. */
+    private void toComputer() {
+        Player p = body();
+        gone = true;
+        if (out || p.hasLost() || p.getGame().isGameOver() || !person) return;
+        PlayerControllerHuman c = hand();
+        for (Player other : p.getGame().getPlayers()) if (other != p) other.removeController(p);
+        Input asked = c.getInputQueue().getInput();
+        brain = new PlayerControllerAi(p.getGame(), p, GamePlayerUtil.createAiPlayer(name, 0));
+        person = false;
+        p.dangerouslySetController(brain);
+        busy = false;
+        Table.company();
+        Table.story.note("A computer plays for " + name);
+        if (asked != null) try {
+            // A half-made decision is finished by the computer, not thrown away.
+            var fight = p.getGame().getPhaseHandler().getCombat();
+            if (asked instanceof InputPassPriority chance) chance.restartPrompt();
+            else if (asked instanceof InputAttack && fight != null) brain.declareAttackers(p, fight);
+            else if (asked instanceof InputBlock && fight != null) brain.declareBlockers(p, fight);
+        } catch (RuntimeException odd) {
+            odd.printStackTrace();
+        }
+        if (asked instanceof InputPassPriority || asked instanceof InputAttack || asked instanceof InputBlock) c.getInputQueue().clearInputs();
+        else letGo();
+        Table.others(this);
+    }
+
+    /** A prompt meant for someone who has left. Some can't simply be dropped, such as a trigger that needs a target, so they get the plainest answer. */
+    void letGo() {
+        if (gone && !person && !out && stopped()) release();
+    }
+
+    private void release() {
+        PlayerControllerHuman c = hand();
+        Input asked = c.getInputQueue().getInput();
+        Selection s = getSelection();
+        List<TrackableObject> offered = new ArrayList<>();
+        for (CardView v : s.cards()) offered.add(v);
+        for (TrackableObject t : s.targets()) offered.add(t);
+        if (cancelOn && !name(asked).contains("Mulligan")) c.selectButtonCancel();
+        else if (okOn) c.selectButtonOk();
+        else if (offered.isEmpty()) c.getInputQueue().clearInputs();
+        else {
+            TrackableObject any = offered.get(ThreadLocalRandom.current().nextInt(offered.size()));
+            if (any instanceof CardView v) c.selectCard(v, null, null);
+            else if (any instanceof PlayerView p) c.selectPlayer(p, null);
+            else if (any instanceof StackItemView item) c.selectStackItem(item);
+        }
+    }
+
+    /** Hands the seat to a person, either the one who had it before or someone new. Runs only while the game stands still. */
+    private void toPerson(String who) {
+        Player p = body();
+        var game = p.getGame();
+        PlayerControllerHuman c = hand();
+        if (c == null) {
+            if (p.hasLost()) return;
+            c = new PlayerControllerHuman(game, p, new LobbyPlayerHuman(who));
+            c.setGui(this);
+            setGameView(null);
+            setGameView(game.getView());
+            setOriginalGameController(p.getView(), c);
+            game.subscribeToEvents(new FControlGameEventHandler(c));
+            game.subscribeToEvents(c.getYieldController());
+            openView(new TrackableCollection<>(List.of(p.getView())));
+        }
+        synchronized (this) {
+            known.clear();
+            replies.clear();
+            current = null;
+            pressed = null;
+            conceding = abandoned = backedOut = away = false;
+            gone = false;
+        }
+        if (!who.equals(name)) Table.story.note(who + " takes over from " + name);
+        else if (!person) Table.story.note(name + " is back");
+        name = who;
+        person = true;
+        if (!p.hasLost() && !game.isGameOver()) settled();
+        Table.company();
+        later();
+        Table.others(this);
+    }
+
+    /** Puts the right player and name back on the seat, also after the whole table went back in time. */
+    void settled() {
+        Player p = body();
+        replies.clear();
+        abandoned = backedOut = false;
+        if (hand() != null) hand().getYieldController().setAutoPassUntilEndOfTurn(false);
+        if (p.hasLost()) return;
+        if (person || brain != null) p.dangerouslySetController(person ? hand() : brain);
+        if (!p.getName().equals(name)) p.setName(name);
+        later();
+    }
+
+    /** The table is going back, so whatever is being decided here no longer matters. The game moves on to where it can turn around. */
+    void stepAside() {
+        if (!Table.rewind.due()) return;
+        if (open != null) replies.add(new String[]{"back", ""});
+        else if (stopped()) clicks.execute(() -> {
+            if (!Table.rewind.due() || !stopped()) return;
+            Input asked = hand().getInputQueue().getInput();
+            if (asked instanceof InputPassPriority chance) chance.restartPrompt();
+            else if (asked instanceof InputAttack || asked instanceof InputBlock) hand().getInputQueue().clearInputs();
+            else release();
+        });
+    }
+
+    /** The game is waiting for an answer from this seat. Its thread makes the changes at the table in the meantime. */
+    void nudge() { if (open != null) replies.add(new String[]{"swap", ""}); }
 
     // ------------------------------------------------------------ Telling the window what is going on
 
@@ -156,7 +296,7 @@ final class Seat extends AbstractGuiGame {
                     // Working out costs touches the game, so it waits its turn with the clicks, while the game waits for this seat.
                     priced = turnstile;
                     clicks.execute(() -> {
-                        if (!waiting(c, input)) return;
+                        if (!waiting(c, input) || !Table.quiet()) return;
                         price(c);
                         later();
                     });
@@ -356,7 +496,7 @@ final class Seat extends AbstractGuiGame {
     };
 
     /** The game is stopped at this seat's prompt, so it is safe to change things. */
-    boolean stopped() { return getGameView() != null && hand() != null && waiting(hand(), hand().getInputQueue().getInput()); }
+    boolean stopped() { return Table.quiet() && getGameView() != null && hand() != null && waiting(hand(), hand().getInputQueue().getInput()); }
 
     void giveUp() {
         if (out) return;
@@ -370,10 +510,35 @@ final class Seat extends AbstractGuiGame {
 
     /** How many words each click needs after the seat number. */
     private static final Map<String, Integer> NEEDS = Map.ofEntries(Map.entry("card", 1), Map.entry("player", 1), Map.entry("item", 1), Map.entry("attack", 2), Map.entry("retreat", 1), Map.entry("block", 2),
-        Map.entry("unblock", 1), Map.entry("mana", 1), Map.entry("plan", 1), Map.entry("auto", 1), Map.entry("full", 1), Map.entry("stops", 2), Map.entry("reply", 2));
+        Map.entry("unblock", 1), Map.entry("mana", 1), Map.entry("plan", 1), Map.entry("auto", 1), Map.entry("full", 1), Map.entry("stops", 2), Map.entry("reply", 2), Map.entry("away", 1), Map.entry("rewind", 1), Map.entry("vote", 1));
 
     void receive(String[] w) {
         if (w.length - 2 < NEEDS.getOrDefault(w[1], 0)) return;
+        // Only the server or the host sends these three.
+        if (w[1].equals("stand")) {
+            gone = true;
+            replies.add(new String[]{"leave", ""});
+            Table.swaps.add(this::toComputer);
+            return;
+        }
+        if (w[1].equals("sit")) {
+            String who = w.length > 2 && !w[2].isBlank() ? w[2] : name;
+            Table.swaps.add(() -> toPerson(who));
+            return;
+        }
+        if (w[1].equals("away")) {
+            away = w[2].equals("1");
+            return;
+        }
+        if (gone) return;
+        if (w[1].equals("rewind")) {
+            Table.rewind.ask(this, Integer.parseInt(w[2]));
+            return;
+        }
+        if (w[1].equals("vote")) {
+            Table.rewind.answer(this, w[2].equals("1"));
+            return;
+        }
         if (w[1].equals("reply")) {
             replies.add(new String[]{w[2], w[3]});
             return;
@@ -398,6 +563,7 @@ final class Seat extends AbstractGuiGame {
         }
         clicks.execute(() -> {
             try {
+                for (int i = 0; i < 40 && !Table.quiet(); i++) Thread.sleep(25);
                 click(w);
             } catch (Throwable t) {
                 t.printStackTrace();
@@ -406,7 +572,7 @@ final class Seat extends AbstractGuiGame {
         });
     }
 
-    private void refuse(String why) { Table.send(number, "refused", "\"text\":" + Look.q(why)); }
+    void refuse(String why) { Table.send(number, "refused", "\"text\":" + Look.q(why)); }
 
     private void click(String[] w) {
         PlayerControllerHuman c = hand();
@@ -542,6 +708,8 @@ final class Seat extends AbstractGuiGame {
         try {
             while (!gone && !conceding) {
                 String[] r = replies.take();
+                if (r[0].equals("swap")) Table.swap();
+                if (r[0].equals("back") && Table.rewind.due()) break;
                 if (r[0].equals(Integer.toString(n))) return r[1];
             }
         } catch (InterruptedException stopped) {

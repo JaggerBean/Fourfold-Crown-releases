@@ -6,8 +6,8 @@ Card, dice, chip, coin, page and blade sounds by Kenney (https://kenney.nl). Bel
 
 Interface icons
 From https://game-icons.net, CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/). Colors changed.
-Lorc: crown, cog, tombstone, portal, scroll
-Delapouite: fire spell cast, house, exit door
+Lorc: crown, cog, tombstone, portal, scroll, linked rings
+Delapouite: fire spell cast, house, exit door, chat bubble, backward time
 Faithtoken: card pick
 
 Mana and tap symbols
@@ -24,3 +24,6 @@ This is an unofficial fan project. It is not affiliated with or endorsed by Wiza
 
 Card details and downloaded card pictures
 From https://scryfall.com, fetched by each player's own copy of the game. Card pictures are copyright Wizards of the Coast. Scryfall is not affiliated with this project.
+
+Combos
+From Commander Spellbook (https://commanderspellbook.com), asked for one deck at a time by whoever runs the match. Commander Spellbook is not affiliated with this project.

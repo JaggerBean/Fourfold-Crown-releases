@@ -33,6 +33,31 @@ final class Story {
         boolean combat = true;
     }
 
+    /** The log as it stood at one moment. */
+    record Page(List<String> lines, int turn, int owner, Map<Integer, Integer> mulligans, Set<Integer> out) { }
+
+    synchronized Page page() {
+        settle();
+        return new Page(List.copyOf(lines), turn, owner, Map.copyOf(mulligans), Set.copyOf(out));
+    }
+
+    /** Goes back to an earlier page and says so. */
+    synchronized void turn(Page page, String why) {
+        for (Map<?, ?> waiting : List.of(made, gone, milled, drawn, fired, life, wounds)) waiting.clear();
+        sacrificed.clear();
+        lines.clear();
+        lines.addAll(page.lines);
+        turn = page.turn;
+        owner = page.owner;
+        mulligans.clear();
+        mulligans.putAll(page.mulligans);
+        out.clear();
+        out.addAll(page.out);
+        add(why);
+    }
+
+    synchronized void note(String text) { line(text); }
+
     synchronized int mulligans(PlayerView p) { return mulligans.getOrDefault(p.getId(), 0); }
 
     /** Newest first, each as [turn, whose turn, words]. */
@@ -63,11 +88,12 @@ final class Story {
         if (last == null) return;
         for (String verb : new String[]{" casts ", " plays ", " uses "}) if (last.contains(",\"" + who + verb)) {
             lines.removeFirst();
+            Table.rewind.unsay(who + verb);
             return;
         }
     }
 
-    private static String name(GameEntityView e) {
+    static String name(GameEntityView e) {
         if (e instanceof PlayerView p) return p.getName();
         if (!(e instanceof CardView c)) return "something";
         if (c.isFaceDown()) return "a face-down card";
