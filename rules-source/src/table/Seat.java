@@ -59,6 +59,16 @@ final class Seat extends AbstractGuiGame {
     private int questions;
     /** Sends the question being waited on once more, for someone who has just come back. */
     private volatile Runnable open;
+    /** Has asked to concede, so nothing more is asked of this person. */
+    private volatile boolean conceding;
+    /** Backed out of a spell halfway. The next payment or target prompt is cancelled for them. */
+    private volatile boolean abandoned, backedOut;
+    /** A prompt that needs this person is up. */
+    private volatile boolean busy;
+    // Spells with several modes ask for them one at a time.
+    private int modeCard, modePrompt, modeCount;
+    /** The card that was refused for want of mana. Playing it again goes ahead. */
+    private int shortOf;
 
     Seat(int number) { this.number = number; }
 
@@ -74,8 +84,11 @@ final class Seat extends AbstractGuiGame {
 
     // ------------------------------------------------------------ Telling the window what is going on
 
+    boolean asking() { return !gone && !out && !Table.over && (busy || open != null); }
+    int who() { return me == null ? 0 : Look.id(me); }
+
     /** Prompt, buttons and board change separately. Wait for them to settle, then send one picture. */
-    private void later() {
+    void later() {
         synchronized (clock) {
             if (due != null) due.cancel(false);
             due = clock.schedule(this::now, 25, TimeUnit.MILLISECONDS);
@@ -116,8 +129,22 @@ final class Seat extends AbstractGuiGame {
             current = input;
             turnstile++;
             pressed = null;
+            shortOf = 0;
+        }
+        if (abandoned && input instanceof InputPassPriority && waiting(c, input)) {
+            abandoned = false;
+            // A free spell without targets never asked for anything that could be cancelled, so take the whole step back.
+            if (!backedOut) clicks.execute(() -> {
+                if (waiting(c, input) && c.tryUndoLastAction()) Table.story.unsay(me.getName());
+                later();
+            });
+            if (!backedOut) return;
         }
         if (input != null && press(c, input, g)) return;
+        if (busy != (input != null)) {
+            busy = input != null;
+            Table.others(this);
+        }
         Set<String> before = new HashSet<>(known);
         try {
             Look look = new Look(this, known);
@@ -187,6 +214,16 @@ final class Seat extends AbstractGuiGame {
     /** Presses the obvious button. Returns true when it did, since the picture is about to change. */
     private boolean press(PlayerControllerHuman c, Input input, GameView g) {
         Object key = null;
+        if (abandoned && cancelOn && !(input instanceof InputPassPriority)) {
+            if (input != pressed) {
+                pressed = input;
+                backedOut = true;
+                clicks.execute(() -> {
+                    if (waiting(c, input)) c.selectButtonCancel();
+                });
+            }
+            return true;
+        }
         if (input instanceof InputPassPriority && !full) {
             StackItemView top = g.peekStack();
             // Your own spells resolve by themselves. Other people's wait only if you could answer.
@@ -241,6 +278,8 @@ final class Seat extends AbstractGuiGame {
         SpellAbility sa = card.getFirstSpellAbility();
         if (sa == null || card.isLand()) return null;
         sa.setActivatingPlayer(p);
+        // What was aimed at in an attempt that was taken back must not raise the price.
+        if (sa.usesTargeting()) sa.clearTargets();
         return sa;
     }
 
@@ -329,7 +368,12 @@ final class Seat extends AbstractGuiGame {
     /** Waits behind the clicks, so nothing else is touching the game. */
     void inTurn(Runnable work) { clicks.execute(work); }
 
+    /** How many words each click needs after the seat number. */
+    private static final Map<String, Integer> NEEDS = Map.ofEntries(Map.entry("card", 1), Map.entry("player", 1), Map.entry("item", 1), Map.entry("attack", 2), Map.entry("retreat", 1), Map.entry("block", 2),
+        Map.entry("unblock", 1), Map.entry("mana", 1), Map.entry("plan", 1), Map.entry("auto", 1), Map.entry("full", 1), Map.entry("stops", 2), Map.entry("reply", 2));
+
     void receive(String[] w) {
+        if (w.length - 2 < NEEDS.getOrDefault(w[1], 0)) return;
         if (w[1].equals("reply")) {
             replies.add(new String[]{w[2], w[3]});
             return;
@@ -347,6 +391,7 @@ final class Seat extends AbstractGuiGame {
         }
         if (w[1].equals("concede")) {
             if (w.length > 2) gone = true;
+            conceding = true;
             Table.leaving.add(this);
             replies.add(new String[]{"leave", ""});
             return;
@@ -381,11 +426,14 @@ final class Seat extends AbstractGuiGame {
                 if (c.getInputQueue().getInput() instanceof InputPassPriority) c.selectButtonOk();
             }
             case "undo" -> {
+                boolean tapped = !c.getPlayer().getManaPool().isEmpty();
                 if (!c.tryUndoLastAction()) refuse("There is nothing to take back.");
+                else if (!tapped) Table.story.unsay(me.getName());
             }
             case "card" -> {
                 if (w.length > 3 && Integer.parseInt(w[3]) != turnstile || !waiting(c, c.getInputQueue().getInput())) return;
                 CardView v = view(w[2]);
+                if (v != null && short_(c, card(Integer.parseInt(w[2])))) return;
                 String before = text;
                 if (v == null || !c.selectCard(v, null, null)) {
                     // Taking back a target also counts as "not selected". Only speak up when something was wrong.
@@ -441,6 +489,29 @@ final class Seat extends AbstractGuiGame {
         later();
     }
 
+    /** Says so when a card can't be paid for, instead of leaving it half cast. Playing it again goes ahead, for mana Forge can't foresee. */
+    private boolean short_(PlayerControllerHuman c, Card card) {
+        if (!(c.getInputQueue().getInput() instanceof InputPassPriority) || card == null || card.isLand() || !autoPay || shortOf == card.getId() + 1 || card.isInZone(ZoneType.Battlefield)) return false;
+        for (CardView v : getSelection().actionable()) if (v.getId() == card.getId()) return false;
+        if (card.getAllPossibleAbilities(c.getPlayer(), true).isEmpty()) return false;
+        boolean[] payable = {false};
+        Player p = c.getPlayer();
+        asComputer(p, () -> {
+            for (SpellAbility sa : card.getAllPossibleAbilities(p, true)) {
+                sa.setActivatingPlayer(p);
+                if (sa.usesTargeting()) sa.clearTargets();
+                payable[0] |= ComputerUtilMana.canPayManaCost(sa, p, 0, false);
+            }
+        });
+        if (payable[0]) {
+            refuse(card.getCurrentState().getName() + " has nothing to target right now.");
+            return true;
+        }
+        shortOf = card.getId() + 1;
+        refuse("You can't pay for " + card.getCurrentState().getName() + " right now. Play it again to tap mana yourself.");
+        return true;
+    }
+
     private boolean stale(String[] w) { return w.length > 2 && Integer.parseInt(w[2]) != turnstile; }
 
     private static void read(Set<Integer> into, String list) {
@@ -453,7 +524,7 @@ final class Seat extends AbstractGuiGame {
     /** Sends a question and waits. Someone who has left gives the smallest legal answer. */
     private String question(String type, String title, CardView about, String fallback, Function<Look, String> body) {
         final int n;
-        if (gone) return fallback;
+        if (gone || out || conceding || abandoned) return fallback;
         synchronized (this) {
             n = ++questions;
         }
@@ -467,8 +538,9 @@ final class Seat extends AbstractGuiGame {
         };
         open = send;
         send.run();
+        Table.others(this);
         try {
-            while (!gone) {
+            while (!gone && !conceding) {
                 String[] r = replies.take();
                 if (r[0].equals(Integer.toString(n))) return r[1];
             }
@@ -476,6 +548,7 @@ final class Seat extends AbstractGuiGame {
             Thread.currentThread().interrupt();
         } finally {
             if (open == send) open = null;
+            Table.others(this);
         }
         return fallback;
     }
@@ -494,10 +567,24 @@ final class Seat extends AbstractGuiGame {
             for (T o : from) j.add(look.thing(o, label == null ? null : label.apply(o)));
             return "\"min\":" + least + ",\"max\":" + most + ",\"options\":" + j;
         });
+        int[] places = numbers(answer);
         List<T> picked = new ArrayList<>();
-        for (String i : answer.split(",")) if (!i.isBlank() && Integer.parseInt(i.trim()) < from.size()) picked.add(from.get(Integer.parseInt(i.trim())));
-        if (picked.size() < least || picked.size() > most) return new ArrayList<>(from.subList(0, least));
-        return picked;
+        // Every answer has to be one of the options, and each can be picked once.
+        boolean fair = places != null && places.length >= least && places.length <= most && Arrays.stream(places).distinct().count() == places.length;
+        if (fair) for (int i : places) {
+            if (i < 0 || i >= from.size()) fair = false;
+            else picked.add(from.get(i));
+        }
+        return fair ? picked : new ArrayList<>(from.subList(0, least));
+    }
+
+    /** Reads "3,1,4". Anything else is null. */
+    private static int[] numbers(String list) {
+        try {
+            return Arrays.stream(list.split(",")).filter(s -> !s.isBlank()).mapToInt(s -> Integer.parseInt(s.trim())).toArray();
+        } catch (NumberFormatException nonsense) {
+            return null;
+        }
     }
 
     private boolean yes(String title, CardView about, String yes, String no) {
@@ -513,7 +600,7 @@ final class Seat extends AbstractGuiGame {
     }
 
     /** Shares out numbers. Each row has a least amount, and all of them must add up to the total. */
-    private int[] share(String title, CardView about, int total, List<Object> rows, int[] lethal, int least, int[] start) {
+    private int[] share(String title, CardView about, int total, List<Object> rows, int[] lethal, int least, int[] start, boolean trample) {
         StringJoiner given = new StringJoiner(",");
         for (int n : start) given.add(Integer.toString(n));
         String answer = question("share", title, about, given.toString(), look -> {
@@ -522,10 +609,17 @@ final class Seat extends AbstractGuiGame {
             for (int n : lethal) k.add(Integer.toString(n));
             return "\"total\":" + total + ",\"least\":" + least + ",\"start\":[" + given + "],\"lethal\":" + k + ",\"options\":" + j;
         });
-        int[] out = new int[rows.size()];
-        int sum = 0, i = 0;
-        for (String s : answer.split(",")) if (i < out.length && !s.isBlank()) sum += out[i++] = Integer.parseInt(s.trim());
-        return sum == total ? out : start;
+        int[] given2 = numbers(answer);
+        if (given2 == null || given2.length != rows.size()) return start;
+        long sum = 0;
+        for (int n : given2) {
+            if (n < least || n > total) return start;
+            sum += n;
+        }
+        // Trample reaches the player only after every blocker has lethal damage.
+        int last = given2.length - 1;
+        if (trample && given2[last] > 0) for (int i = 0; i < last; i++) if (given2[i] < lethal[i]) return start;
+        return sum == total ? given2 : start;
     }
 
     @Override
@@ -544,7 +638,7 @@ final class Seat extends AbstractGuiGame {
         }
         start[rows.size() - 1] += left;
         // Nothing to decide when one blocker takes it all.
-        int[] out = rows.size() == 1 || !touch && lethal[0] >= damage && !overrideOrder ? start : share("Assign Combat Damage", attacker, damage, rows, lethal, 0, start);
+        int[] out = rows.size() == 1 || !touch && lethal[0] >= damage && !overrideOrder ? start : share("Assign Combat Damage", attacker, damage, rows, lethal, 0, start, through && !overrideOrder);
         for (int i = 0; i < blockers.size(); i++) result.put(blockers.get(i), out[i]);
         if (through) result.put(null, out[rows.size() - 1]);
         return result;
@@ -561,14 +655,16 @@ final class Seat extends AbstractGuiGame {
             start[i] += more;
             left -= more;
         }
-        int[] out = share("Divide " + amount + " " + label, source, amount, rows, new int[rows.size()], atLeastOne ? 1 : 0, start);
+        int[] out = share("Divide " + amount + " " + label, source, amount, rows, new int[rows.size()], atLeastOne ? 1 : 0, start, false);
         Map<Object, Integer> result = new LinkedHashMap<>();
         for (int i = 0; i < out.length; i++) result.put(rows.get(i), out[i]);
         return result;
     }
 
     private Integer amount(String title, int min, int max) {
-        if (max <= min) return min;
+        if (max <= min || abandoned) return min;
+        // The choices made while casting can be backed out of, and the spell goes back.
+        boolean casting = title.matches("(?s)Choose .+ for .+") && !hand().getGame().getStackZone().isEmpty();
         int most = max > min + 999 ? min + 999 : max;
         int start = min;
         if (title.contains("X")) {
@@ -583,8 +679,10 @@ final class Seat extends AbstractGuiGame {
             }
         }
         final int first = start;
-        String r = question("number", title, subject, Integer.toString(min), look -> "\"min\":" + min + ",\"max\":" + most + ",\"start\":" + first);
-        return r.isBlank() ? null : Integer.valueOf(Math.max(min, Math.min(most, Integer.parseInt(r))));
+        String r = question("number", title, subject, Integer.toString(min), look -> "\"min\":" + min + ",\"max\":" + most + ",\"start\":" + first + ",\"back\":" + casting);
+        if (casting && r.equals("back")) return null;
+        int[] n = numbers(r);
+        return n == null || n.length != 1 ? Integer.valueOf(min) : Integer.valueOf(Math.max(min, Math.min(most, n[0])));
     }
 
     @Override public Integer getInteger(String title, int min, int max, boolean down) { return amount(title, min, max); }
@@ -598,7 +696,36 @@ final class Seat extends AbstractGuiGame {
             ask("reveal", title, null, from, 0, 0, label == null ? null : label::apply);
             return new ArrayList<>();
         }
-        return ask("choose", title, subjectFor(from), from, min, max, label == null ? null : label::apply);
+        CardView about = subjectFor(from);
+        if (about != null && title.contains("Choose a mode")) return modes(title, about, from, min, max);
+        return ask("choose", title, about, from, min, max, label == null ? null : label::apply);
+    }
+
+    private static final java.util.regex.Pattern SEVERAL = java.util.regex.Pattern.compile("[Cc]hoose (up to )?(two|three|four|five)");
+
+    /** Which of several modes is being picked, such as "Choose two: first choice". */
+    private static String ordinal(CardView card, int n) {
+        String text = card.getCurrentState().getOracleText();
+        var many = SEVERAL.matcher(text == null ? "" : text);
+        if (!many.find()) return n > 1 ? "Choice " + n : "";
+        String[] names = {"first", "second", "third", "fourth", "fifth"};
+        return "Choose " + many.group(2) + ": " + names[Math.min(n, 5) - 1] + " choice";
+    }
+
+    /** One mode of a spell. Before the first one is picked the spell can still be taken back. */
+    private <T> List<T> modes(String title, CardView about, List<T> from, int min, int max) {
+        if (modeCard != about.getId() || modePrompt != turnstile) modeCount = 0;
+        modeCard = about.getId();
+        modePrompt = turnstile;
+        Card spell = card(Look.id(about));
+        boolean back = modeCount++ == 0 && min == 1 && spell != null && spell.isInZones(List.of(ZoneType.Stack, ZoneType.Hand, ZoneType.Command)) && spell.getManaCost().getCMC() > 0;
+        List<T> picked = ask(back ? "mode" : "choose", title + "\n" + ordinal(about, modeCount), about, from, back ? 0 : min, max, null);
+        if (picked.isEmpty() && back && !conceding && !gone && !out) {
+            backedOut = false;
+            abandoned = true;
+            return new ArrayList<>(from.subList(0, 1));
+        }
+        return picked.isEmpty() && min > 0 ? new ArrayList<>(from.subList(0, 1)) : picked;
     }
 
     private CardView subjectFor(List<?> from) { return !from.isEmpty() && from.get(0) instanceof SpellAbilityView s ? s.getHostCard() : null; }

@@ -161,14 +161,22 @@ final class Look {
     String thing(Object o, String label) {
         if (o instanceof CardView c) return "{\"card\":" + card(c) + (label == null ? "" : ",\"label\":" + q(label)) + "}";
         if (o instanceof PlayerView p) return "{\"player\":" + id(p) + ",\"text\":" + q(p.getName()) + "}";
-        if (o instanceof SpellAbilityView s) return "{\"text\":" + q(clean(s.getDescription() == null || s.getDescription().isEmpty() ? s.toString() : s.getDescription(), s.getHostCard())) + ",\"spell\":" + s.isSpell()
+        if (o instanceof SpellAbilityView s) return "{\"text\":" + q(clean(s.getDescription() == null || s.getDescription().isEmpty() ? s.toString() : s.getDescription(), s.getHostCard())) + cause(s.toString()) + ",\"spell\":" + s.isSpell()
             + (s.getHostCard() == null ? "" : ",\"card\":" + card(s.getHostCard())) + "}";
-        if (o instanceof StackItemView s) return "{\"text\":" + q(clean(s.getText(), s.getSourceCard())) + (s.getSourceCard() == null ? "" : ",\"card\":" + card(s.getSourceCard())) + "}";
+        if (o instanceof StackItemView s) return "{\"text\":" + q(clean(s.getText(), s.getSourceCard())) + cause(s.getText()) + (s.getSourceCard() == null ? "" : ",\"card\":" + card(s.getSourceCard())) + "}";
         if (o instanceof CardStateView s) return "{\"card\":{\"id\":" + id(s.getCard()) + ",\"title\":" + q(s.getName()) + ",\"f\":" + q(fact(s.getCard(), s)) + ",\"token\":false,\"tapped\":false,\"counters\":0}}";
         if (o instanceof MagicColor.Color c) return "{\"color\":" + q(MagicColor.toShortString(c.getColorMask())) + ",\"text\":" + q(c.getTranslatedName()) + "}";
         if (o instanceof PaperCard p) return "{\"name\":" + q(p.getName()) + ",\"text\":" + q(p.getName()) + "}";
         if (o instanceof CardFaceView f) return "{\"name\":" + q(f.getName()) + ",\"text\":" + q(label == null ? f.toString() : label) + "}";
         return "{\"text\":" + q(label == null ? String.valueOf(o) : label) + "}";
+    }
+
+    private static final java.util.regex.Pattern CAUSE = java.util.regex.Pattern.compile("\\[(?:Attacker|Zone Changer|Card|Blocker|Source|Object): ([^\\](]+?)(?: Token)? ?\\((\\d+)\\)");
+
+    /** Which card set a trigger off, so two copies of the same trigger can be told apart. */
+    private static String cause(String text) {
+        var found = CAUSE.matcher(text == null ? "" : text);
+        return found.find() ? ",\"cause\":" + q(found.group(1).trim()) + ",\"cause_id\":" + (Integer.parseInt(found.group(2)) + 1) : "";
     }
 
     static String clean(String text, CardView host) {
@@ -268,7 +276,7 @@ final class Look {
             z.add("\"Stack\":" + stacks.getOrDefault(id(p), new StringJoiner("", "[", "]")));
             if (mine) z.add("\"Hand\":" + zone(copy(p.getHand())));
             players.add(q(id(p)) + ":{\"name\":" + q(p.getName()) + ",\"life\":" + p.getLife() + ",\"hand\":" + p.getZoneSize(ZoneType.Hand) + ",\"left\":" + p.getZoneSize(ZoneType.Library)
-                + ",\"lost\":" + p.getHasLost() + ",\"mana\":" + mana + ",\"wounds\":" + wounds + ",\"leaders\":" + lead + ",\"marks\":" + marks + ",\"ai\":" + p.isAI()
+                + ",\"lost\":" + p.getHasLost() + ",\"mana\":" + mana + ",\"wounds\":" + wounds + ",\"leaders\":" + lead + ",\"marks\":" + marks + ",\"mulligans\":" + Table.story.mulligans(p) + ",\"ai\":" + p.isAI()
                 + (!library.isEmpty() && library.get(0) != null && !p.getHasLost() && seat.mayView(library.get(0)) ? ",\"top\":" + card(library.get(0)) : "")
                 + (mine ? ",\"extra\":" + zone(copy(p.getFlashback())) : "") + ",\"zones\":" + z + "}");
         }
@@ -288,20 +296,10 @@ final class Look {
         }
         int winner = 0;
         if (Table.over || g.isGameOver()) for (PlayerView p : g.getPlayers()) if (!p.getHasLost()) winner = id(p);
-        StringJoiner log = new StringJoiner(",", "[", "]");
-        var entries = g.getGameLog() == null ? List.<forge.game.GameLogEntry>of() : g.getGameLog().getAllEntries();
-        int count = 0;
-        for (int i = entries.size() - 1; i >= 0 && count < 40; i--) {
-            var e = entries.get(i);
-            switch (e.type()) {
-                case PHASE, TURN, MANA, ZONE_CHANGE, MATCH_RESULTS, SIDEBOARD, ANTE, DRAFT -> { }
-                default -> {
-                    log.add(q(e.message()));
-                    count++;
-                }
-            }
-        }
+        // Who everyone is waiting for, which can be several people at once.
+        StringJoiner deciding = new StringJoiner(",", "[", "]");
+        for (Seat s : Table.seats) if (s.asking()) deciding.add(Integer.toString(s.who()));
         return "\"turn\":" + g.getTurn() + ",\"step\":" + step(g.getPhase()) + ",\"active\":" + id(g.getPlayerTurn()) + ",\"me\":" + id(me) + ",\"top\":" + top + ",\"top_owner\":" + topOwner
-            + ",\"over\":" + (Table.over || g.isGameOver()) + ",\"winner\":" + winner + ",\"day\":" + q(seat.getDayTime()) + ",\"priority\":" + waiting + ",\"casting\":" + casting + ",\"attacks\":" + fights + ",\"players\":" + players + ",\"log\":" + log;
+            + ",\"over\":" + (Table.over || g.isGameOver()) + ",\"winner\":" + winner + ",\"day\":" + q(seat.getDayTime()) + ",\"priority\":" + waiting + ",\"casting\":" + casting + ",\"attacks\":" + fights + ",\"players\":" + players + ",\"deciding\":" + deciding + ",\"log\":" + Table.story.json(60);
     }
 }

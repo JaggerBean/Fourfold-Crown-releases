@@ -11,6 +11,7 @@ export PATH="${JDK:+$JDK/bin:}$PATH"
 javac --release 17 -Xlint:none -cp "$(win "$jar")" -d "$(win "$tmp")" "$here"/src/table/*.java
 jar --create --file "$(win "$out/table.jar")" -C "$(win "$tmp")" .
 rm -rf "$out/source"; mkdir -p "$out/source"; cp -r "$here/src" "$here/build.sh" "$out/source/"; cp "$here/NOTICE.txt" "$out/NOTICE.txt"
+list() { java -Djava.awt.headless=true -cp "$(win "$out/table.jar")$([ -n "$WINDIR" ] && echo ';' || echo ':')$(win "$out/forge.jar")" table.Index "$(win "$out")"; rm -rf "$out/data" "$out/engine.log" "$out/forge.profile.properties"; }
 [ "$3" = quick ] && exit 0
 cp "$jar" "$out/forge.jar"
 mkdir -p "$out/res/languages" "$out/res/quest"
@@ -22,4 +23,6 @@ cp "$forge"/res/languages/en-US.properties "$out/res/languages/"
 cp -r "$forge/res/quest/commanderprecons" "$out/res/quest/"
 cp "$forge/LICENSE.txt" "$out/LICENSE.txt"
 [ -e "$out/java" ] || jlink --add-modules java.base,java.desktop,java.logging,java.xml,java.naming,java.sql,java.management,java.net.http,java.prefs,java.instrument,jdk.unsupported,jdk.crypto.ec,jdk.zipfs --strip-debug --no-header-files --no-man-pages --compress zip-6 --output "$(win "$out/java")"
+# Every card with its colors and limits, for checking decks.
+list
 du -sh "$out" "$out"/*

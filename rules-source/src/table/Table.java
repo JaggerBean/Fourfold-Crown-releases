@@ -30,7 +30,6 @@ import forge.player.LobbyPlayerHuman;
 import java.io.*;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.text.Normalizer;
 import java.util.*;
 
 /**
@@ -63,6 +62,15 @@ public final class Table {
         out.flush();
         String home = new File(args[2]).getAbsolutePath().replace(File.separatorChar, '/') + "/";
         dev = args.length > 3 && args[3].equals("dev");
+        prepare(home, true);
+        send(0, "ready", "");
+        listen(socket);
+        System.exit(0);
+    }
+
+    /** Starts Forge on the card files in this folder, with its own settings and log beside them. */
+    static void prepare(String home, boolean lazy) throws IOException {
+        folder = home;
         // Forge keeps its settings in this folder, not among the player's own files.
         try (FileWriter profile = new FileWriter(home + "forge.profile.properties")) {
             profile.write("userDir=" + home + "data/\ncacheDir=" + home + "data/cache/\n");
@@ -73,13 +81,13 @@ public final class Table {
         GuiBase.setInterface(new GuiDesktop() {
             @Override public String getAssetsDir() { return home; }
             @Override public void showBugReportDialog(String title, String text, boolean exit) {
-                for (Seat s : seats) send(s.number, "notice", "\"text\":" + Look.q("The rules engine hit an error. If the game stops responding, leave the table and start again."));
+                for (Seat s : seats) send(s.number, "notice", "\"text\":" + Look.q("Something went wrong in this match. If it stops responding, leave the table and start again."));
             }
             // Trophies would need Forge's own artwork.
             @Override public ISkinImage createLayeredImage(PaperCard card, FSkinProp background, String overlay, float opacity) { return null; }
         });
         FModel.initialize(null, p -> {
-            p.setPref(FPref.LOAD_CARD_SCRIPTS_LAZILY, true);
+            p.setPref(FPref.LOAD_CARD_SCRIPTS_LAZILY, lazy);
             p.setPref(FPref.UI_LANGUAGE, "en-US");
             p.setPref(FPref.PLAYER_NAME, "Player");
             for (FPref off : new FPref[]{FPref.UI_ENABLE_SOUNDS, FPref.UI_ENABLE_MUSIC, FPref.UI_RECORD_REPLAYS, FPref.UI_SELECT_FROM_CARD_DISPLAYS,
@@ -89,7 +97,9 @@ public final class Table {
             p.setPref(FPref.YIELD_AVAILABLE_ACTIONS_BUDGET_MS, "1500");
             return null;
         });
-        send(0, "ready", "");
+    }
+
+    private static void listen(Socket socket) throws IOException {
         BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
         List<RegisteredPlayer> players = new ArrayList<>();
         Map<RegisteredPlayer, IGuiGame> screens = new HashMap<>();
@@ -102,7 +112,7 @@ public final class Table {
                 switch (w[0]) {
                     case "quit" -> System.exit(0);
                     case "speed" -> {
-                        speed = Float.parseFloat(w[1]);
+                        speed = Math.max(0.1f, Float.parseFloat(w[1]));
                         // Computer players think harder at normal speed. The fast settings skip the deep search.
                         think(!light && speed < 1.5f);
                     }
@@ -174,14 +184,25 @@ public final class Table {
                     }
                     default -> {
                         int seat = Integer.parseInt(w[0]);
-                        if (seat > 0 && seat <= seats.size()) seats.get(seat - 1).receive(w);
+                        try {
+                            if (seat > 0 && seat <= seats.size() && w.length > 1) seats.get(seat - 1).receive(w);
+                        } catch (RuntimeException odd) {
+                            // A message that makes no sense must never stop the match for everyone else.
+                            odd.printStackTrace();
+                        }
                     }
                 }
             }
         } catch (IOException closed) {
             // The window has gone, so the game goes with it.
         }
-        System.exit(0);
+    }
+
+    static final Story story = new Story();
+
+    /** Tells everyone else at the table that this person has started or stopped deciding. */
+    static void others(Seat me) {
+        for (Seat s : seats) if (s != me) s.later();
     }
 
     /** People who have given up. Each is taken out only while the game stands still, never in the middle of something. */
@@ -225,6 +246,7 @@ public final class Table {
 
     private static final List<Object[]> pending = new ArrayList<>();
     private static Map<String, String> plain;
+    private static String folder;
 
     /** The printing asked for, any printing of that name, or a card whose name differs only in accents and punctuation. */
     static PaperCard find(String name, String set, String number) {
@@ -238,7 +260,20 @@ public final class Table {
             if (card == null) card = FModel.getMagicDb().getVariantCards().getCard(title);
             if (card != null) return card;
         }
-        return null;
+        // Perhaps it is spelled a little differently, or goes by another name on some printing.
+        if (plain == null) {
+            plain = new HashMap<>();
+            try {
+                for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(folder, "cards.tsv"), StandardCharsets.UTF_8)) {
+                    String[] w = line.split("\t", -1);
+                    plain.put(w[0], w.length > 8 && !w[8].isEmpty() ? w[8] : w[1]);
+                }
+            } catch (IOException missing) {
+                missing.printStackTrace();
+            }
+        }
+        String real = plain.get(Index.plain(name));
+        return real == null || real.equals(name) ? null : find(real, set, number);
     }
 
     /** Slows the game down enough to follow. It runs on the game's own thread, so everything waits with it. */
@@ -264,6 +299,7 @@ public final class Table {
         @Subscribe
         public void receive(GameEvent event) {
             try {
+                story.hear(event);
                 if (event instanceof GameEventSpellAbilityCast e) {
                     boolean own = e.sa().getHostCard() != null && e.si() != null && !e.si().isAbility();
                     hold(own ? 950 : 800);
@@ -289,6 +325,7 @@ public final class Table {
                     if (e.phase() == PhaseType.UPKEEP || e.phase() == PhaseType.DRAW || e.phase() == PhaseType.MAIN1 || e.phase() == PhaseType.MAIN2 || e.phase() == PhaseType.END_OF_TURN) hold(110);
                 } else if (event instanceof GameEventPlayerPriority) {
                     if (Thread.currentThread().getName().startsWith("Game")) settle();
+                    if (match.getGame() != null && match.getGame().getView() != null) story.pause(match.getGame().getView().getPlayers());
                     if (hurt) {
                         hurt = false;
                         hold(520);
