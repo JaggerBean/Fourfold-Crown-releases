@@ -2,16 +2,50 @@ Battlefields and title scenery
 Rendered for this project in Blender from Poly Haven models, textures and sky (CC0, https://polyhaven.com).
 
 Sounds
+Table effects edited and layered from CC0 recordings and sound effects on Freesound.
+https://creativecommons.org/publicdomain/zero/1.0/  |  https://freesound.org/s/<ID>/
+Abacagi, 494476
+alegemaate, 364700
+Ali_6868, 384916, 384918, 384919
+AuDRoger, 471148, 471147
+be-steele, 323051
+Bird_man, 275159
+bouncyballblue, 529396
+ceich93, 264276
+CogFireStudios, 547042
+craigsmith, 675772
+deleted_user_2104797, 164596
+eben-frostey, 608685
+egomassive, 536783
+EminYILDIRIM, 536087
+EpicSoundEffects, 475879
+hiddenpersuader, 158190
+HoseNoseSounds, 510732, 510734
+iancsc, 636442
+itinerantmonk108, 668786
+j1987, 79391
+jtnewlin13, 349863
+lolamadeus, 179341
+MellowAudio, 591486
+nettimato, 353974, 353975
+Nox_Sound, 554148
+qubodup, 60004
+sefu2010, 435210
+smokebomb99, 147288, 147287
+TheBuilder15, 434896
+zazz.sound.design, 754424, 754420, 754422, 683323
+
+Sound provided the score and field ambience.
 Card, dice, chip, coin, page and blade sounds by Kenney (https://kenney.nl). Bells, gongs, hits and paper from "100 CC0 SFX" by rubberduck on https://opengameart.org. All CC0.
 
 Interface icons
 From https://game-icons.net, CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/). Colors changed.
-Lorc: crown, cog, tombstone, portal, scroll, linked rings
-Delapouite: fire spell cast, house, exit door, chat bubble, backward time
+Lorc: crown, cog, tombstone, portal, scroll, linked rings, world, padlock
+Delapouite: fire spell cast, house, exit door, chat bubble, backward time, person
 Faithtoken: card pick
 
 Mana and tap symbols
-From the Mana project by Andrew Gioia (https://github.com/andrewgioia/mana). The font is SIL OFL 1.1.
+From the Mana project by Andrew Gioia (https://github.com/andrewgioia/mana). The font is SIL OFL 1.1. assets/ui/Mana.ttf is a smaller version with simplified outlines, made with tools/cast_fonts.py.
 The symbols themselves are copyright Wizards of the Coast.
 
 Card back
@@ -19,6 +53,10 @@ Supplied by the project owner. The Magic: The Gathering card back is copyright W
 
 Philosopher and Crimson Text typefaces
 SIL Open Font License 1.1. See assets/ui/OFL-Philosopher.txt and assets/ui/OFL-CrimsonText.txt.
+"Fourfold Cast Heading" and "Fourfold Cast Text" are versions of the two with simplified outlines, under the same license.
+
+Sleeves, card finishes and portrait frames
+Made for this project.
 
 This is an unofficial fan project. It is not affiliated with or endorsed by Wizards of the Coast.
 

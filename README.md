@@ -1,10 +1,12 @@
-# Fourfold Crown
+# Stackbreaker
 
-Play Magic: The Gathering Commander online with two to four friends. Create a lobby, send them the code, and play with full rules on one of six battlefields.
+Play Magic: The Gathering Commander online with two to four players. Bring your own deck list or choose from over 180 ready-made decks. You can also practice against the computer.
 
-This page holds the Windows installer. The easiest way to get the game is through [OneStop](https://github.com/JaggerBean/OneStop-releases/releases/latest). Or download `Fourfold-Crown-Setup.exe` from the [latest release](https://github.com/JaggerBean/Fourfold-Crown-releases/releases/latest) and run it. Windows may warn that it doesn't know the app: choose **More info**, then **Run anyway**.
+## Install on Windows
 
-The game installs for your Windows account only. Removing it keeps your decks.
+Open [OneStop](https://github.com/JaggerBean/OneStop-releases/releases/latest), find **Stackbreaker** under **Apps**, and select **Get**. For a manual install, download [Stackbreaker-Setup.exe](https://github.com/JaggerBean/Fourfold-Crown-releases/releases/latest/download/Stackbreaker-Setup.exe).
+
+**Already playing Fourfold Crown?** Close the game and update it in OneStop. If you installed it manually, run the new installer under the same Windows account. Your decks, settings, and progress carry over. Search for **Stackbreaker** in the Start menu after the update.
 
 ## Playing with friends
 
@@ -18,4 +20,4 @@ If someone loses their connection, their seat is kept for five minutes and the g
 
 The rules are played by [Forge](https://github.com/Card-Forge/forge/tree/forge-2.0.16) 2.0.16, licensed GPL-3.0. It runs as its own program beside the game window. The part that connects the two is also GPL-3.0, and its source is in [rules-source](rules-source) here and in the `rules/source` folder of every installed copy. Artwork, sound and font credits are in [CREDITS.txt](CREDITS.txt).
 
-Fourfold Crown is unofficial Fan Content permitted under the Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC. Card details and pictures come from Scryfall and combos from [Commander Spellbook](https://commanderspellbook.com). Neither is affiliated with this project.
+Stackbreaker is unofficial Fan Content permitted under the Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC. Card details and pictures come from Scryfall and combos from [Commander Spellbook](https://commanderspellbook.com). Neither is affiliated with this project.

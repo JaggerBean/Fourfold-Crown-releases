@@ -89,11 +89,34 @@ final class Look {
         return "";
     }
 
+    private static final java.util.regex.Pattern MADE = java.util.regex.Pattern.compile("_(\\d+)_(\\d+)(_|\\||$)");
+
+    /** A token's own numbers, which its picture is named after. */
+    private static String minted(CardStateView s) {
+        String key = s.getTrackableImageKey();
+        var found = MADE.matcher(key == null ? "" : key);
+        return found.find() ? found.group(1) + "/" + found.group(2) : "";
+    }
+
+    /** What a token can do by itself, from the name of its picture: "r_1_1_goblin_haste" gives "haste". Other cards give nothing. */
+    private static String gift(CardStateView s) {
+        String key = s.getTrackableImageKey();
+        if (s.getCard() == null || !s.getCard().isToken() || key == null) return "";
+        var found = MADE.matcher(key);
+        if (!found.find()) return "";
+        String rest = key.substring(found.end(2)).split("\\|")[0].replaceFirst("^_", ""), title = Index.plain(s.getName().replace(" Token", ""));
+        for (String word : rest.split("_")) if (title.startsWith(word)) {
+            title = title.substring(word.length());
+            rest = rest.length() > word.length() ? rest.substring(word.length() + 1) : "";
+        } else break;
+        return ",\"mint\":" + q(rest.replace('_', ' '));
+    }
+
     private static String face(CardStateView s) {
         String cost = s.getManaCost() == null || s.getManaCost().isNoCost() ? "" : s.getManaCost().toString();
         String text = s.getOracleText();
         if (text == null || text.isEmpty()) text = s.getAbilityText();
-        return "{\"name\":" + q(s.getName()) + ",\"cost\":" + q(cost) + ",\"type\":" + q(s.getType()) + ",\"stats\":" + q(stats(s)) + ",\"base\":" + q(s.isCreature() ? printed(s.getName()) : "") + ",\"text\":" + q(text.replace("\\n", "\n")) + "}";
+        return "{\"name\":" + q(s.getName()) + ",\"cost\":" + q(cost) + ",\"type\":" + q(s.getType()) + ",\"stats\":" + q(stats(s)) + ",\"base\":" + q(!s.isCreature() ? "" : s.getCard() != null && s.getCard().isToken() && !minted(s).isEmpty() ? minted(s) : printed(s.getName())) + ",\"text\":" + q(text.replace("\\n", "\n")) + gift(s) + "}";
     }
 
     private String details(CardView c, CardStateView s) {
@@ -141,7 +164,10 @@ final class Look {
         }
         b.append(",\"counters\":").append(plus);
         if (marks.length() > 2) b.append(",\"marks\":").append(marks);
-        if (c.isCommander()) b.append(",\"commander\":true");
+        if (c.isCommander()) {
+            b.append(",\"commander\":true");
+            if (c.getOwner() != null) b.append(",\"casts\":").append(c.getOwner().getCommanderCast(c));
+        }
         if (c.isInZone(EnumSet.of(ZoneType.Battlefield))) {
             if (c.isSick() && s.isCreature()) b.append(",\"sick\":true");
             if (c.getDamage() > 0) b.append(",\"damage\":").append(c.getDamage());
@@ -239,7 +265,10 @@ final class Look {
                 if (part.getTargetStackItems() != null) for (StackItemView t : part.getTargetStackItems()) aim.add(q("c:" + (ability(t) || t.getSourceCard() == null ? id(t) : id(t.getSourceCard()))));
             }
             String more = ",\"seq\":" + (stack.size() - i) + ",\"aim\":" + aim + ",\"item\":" + s.getId();
-            if (ability(s)) more += ",\"ability\":" + q(brief(clean(s.getText(), source)));
+            if (ability(s)) {
+                more += ",\"ability\":" + q(brief(clean(s.getText(), source))) + ",\"triggered\":" + s.isTrigger();
+                if (source != null && seat.mayView(source)) more += ",\"source_id\":" + id(source);
+            }
             else if (s.getText() != null) more += ",\"says\":" + q(clean(s.getText(), source));
             int owner = id(s.getActivatingPlayer());
             if (source != null) stacks.computeIfAbsent(owner, k -> new StringJoiner(",", "[", "]")).add(card(source, uid, more));
@@ -300,6 +329,6 @@ final class Look {
         StringJoiner deciding = new StringJoiner(",", "[", "]");
         for (Seat s : Table.seats) if (s.asking()) deciding.add(Integer.toString(s.who()));
         return "\"turn\":" + g.getTurn() + ",\"step\":" + step(g.getPhase()) + ",\"active\":" + id(g.getPlayerTurn()) + ",\"me\":" + id(me) + ",\"top\":" + top + ",\"top_owner\":" + topOwner
-            + ",\"over\":" + (Table.over || g.isGameOver()) + ",\"winner\":" + winner + ",\"day\":" + q(seat.getDayTime()) + ",\"priority\":" + waiting + ",\"casting\":" + casting + ",\"attacks\":" + fights + ",\"players\":" + players + ",\"deciding\":" + deciding + ",\"log\":" + Table.story.json(60) + Table.rewind.json() + Table.combos.json(id(me), known);
+            + ",\"over\":" + (Table.over || g.isGameOver()) + ",\"winner\":" + winner + ",\"day\":" + q(seat.getDayTime()) + ",\"priority\":" + waiting + ",\"casting\":" + casting + ",\"attacks\":" + fights + ",\"players\":" + players + ",\"deciding\":" + deciding + ",\"log\":" + Table.story.json(60) + (Table.over || g.isGameOver() ? ",\"summary\":" + Table.story.summary() : "") + Table.rewind.json() + Table.combos.json(id(me), known);
     }
 }

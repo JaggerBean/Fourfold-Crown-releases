@@ -39,6 +39,24 @@ final class Combos {
     /** The turn each one was last announced in, so a card that blinks out and back doesn't announce it again. */
     private final Map<String, Integer> told = new HashMap<>();
     private int numbers;
+    // The rules engine, not a timer, decides who may respond. A new stack
+    // item (including a response) starts a new round of priority.
+    private record Threat(int player, Combo combo, boolean pending) { }
+    private Threat threat;
+    private int top = -1, round, turn;
+    private forge.game.phase.PhaseType phase;
+    private final List<Integer> order = new ArrayList<>();
+    private volatile int deciding;
+    private String response = "";
+
+    boolean responding(int player) { return player != 0 && deciding == player && !Table.over; }
+
+    synchronized void clearResponse() {
+        threat = null;
+        order.clear();
+        response = "";
+        deciding = 0;
+    }
 
     /** id, cards, kinds of cards, what it makes, and the details for the window. */
     synchronized void add(String[] w) {
@@ -48,6 +66,7 @@ final class Combos {
         StringJoiner title = new StringJoiner(" + ");
         for (String part : w[2].split(PART)) {
             String[] f = part.split(FIELD, -1);
+            if (f.length != 4 || f[0].isBlank() || !f[2].matches("[1-9][0-9]?")) return;
             String name = Index.plain(f[0]);
             pieces.add(new Piece(name, null, f[1], Integer.parseInt(f[2]), f[3].equals("1")));
             names.add(name);
@@ -55,6 +74,7 @@ final class Combos {
         }
         if (!w[3].isEmpty()) for (String part : w[3].split(PART)) {
             String[] f = part.split(FIELD, -1);
+            if (f.length != 3 || !f[2].matches("[1-9][0-9]?")) return;
             Predicate<Card> kind = new Query(f[0]).read();
             // Some descriptions can't be judged from here. Saying nothing is better than a false alarm.
             if (kind == null) return;
@@ -71,24 +91,102 @@ final class Combos {
         return c.getPaperCard() != null && !c.isCloned() && PLAIN.computeIfAbsent(c.getPaperCard().getName(), Index::plain).equals(name);
     }
 
+    private static boolean matches(Card c, Combo combo, Piece piece) {
+        if (c == null || c.isFaceDown() || c.isPhasedOut() || piece.leader && !c.isCommander()) return false;
+        return piece.name != null ? called(c, piece.name)
+            : combo.names.stream().noneMatch(name -> called(c, name)) && piece.kind.test(c);
+    }
+
     private static int count(Player p, Combo combo, Piece piece, boolean open) {
         int n = 0;
         for (char z : piece.zones.toCharArray()) {
             // What is in a hand or a library is nobody else's business.
             if (!ZONES.containsKey(z) || open && (z == 'H' || z == 'L')) continue;
             for (Card c : z == 'B' ? p.getCardsIn(ZoneType.Battlefield) : p.getCardsIn(ZONES.get(z))) {
-                if (c.isFaceDown() || c.isPhasedOut() || piece.leader && !c.isCommander()) continue;
-                if (piece.name != null ? called(c, piece.name) : combo.names.stream().noneMatch(name -> called(c, name)) && piece.kind.test(c)) n++;
+                if (matches(c, combo, piece)) n++;
             }
         }
         return n;
+    }
+
+    // Anticipate the last permanent while opponents can still counter it.
+    // Never infer a missing piece from a player's hand, library or face-down cards.
+    private Threat incoming(forge.game.spellability.SpellAbilityStackInstance item) {
+        Player p = item.getActivatingPlayer();
+        var sa = item.getSpellAbility();
+        Card source = sa.getHostCard();
+        if (p == null || source == null || source.isFaceDown()) return null;
+        if (sa.isSpell() && source.isPermanent()) {
+            for (Combo combo : known.values()) {
+                if (combo.pieces.stream().noneMatch(piece -> piece.zones.contains("B") && matches(source, combo, piece))) continue;
+                boolean fills = false;
+                for (Piece piece : combo.pieces) {
+                    int have = count(p, combo, piece, true);
+                    if (have >= piece.count) continue;
+                    if (fills || have != piece.count - 1 || !piece.zones.contains("B") || !matches(source, combo, piece)) {
+                        fills = false;
+                        break;
+                    }
+                    fills = true;
+                }
+                if (fills) return new Threat(p.getId()+1, combo, true);
+            }
+        }
+        for (Ready r : ready.values()) {
+            if (!r.secret && r.player == p && r.combo.pieces.stream().anyMatch(piece -> matches(source, r.combo, piece)))
+                return new Threat(p.getId()+1, r.combo, false);
+        }
+        return null;
+    }
+
+    private void priority(Game game, Threat newlyReady) {
+        var handler = game.getPhaseHandler();
+        var player = handler.getPriorityPlayer();
+        if (player == null || player.hasLost()) { clearResponse(); return; }
+        int id = player.getId()+1;
+        var stack = game.getStack();
+        int next = stack.isEmpty() ? -1 : stack.peek().getId();
+        boolean changed = turn != handler.getTurn() || phase != handler.getPhase();
+        boolean fresh = changed || next != top || order.isEmpty() || newlyReady != null;
+        if (fresh) {
+            // Keep the pause through counterplay on top of a threatened spell.
+            // Do not carry it to an unrelated phase or an emptied stack.
+            Threat current = newlyReady;
+            for (var item : stack) {
+                if (current != null) break;
+                current = incoming(item);
+            }
+            // A removal spell cast during the post-assembly window deserves
+            // the same ordered responses. Stop as soon as the combo breaks.
+            if (current == null && !changed && next != -1 && threat != null && !threat.pending) {
+                Ready r = ready.get((threat.player - 1) + ":" + threat.combo.id);
+                if (r != null && !r.secret) current = threat;
+            }
+            clearResponse();
+            turn = handler.getTurn();
+            phase = handler.getPhase();
+            top = next;
+            if (current == null) return;
+            threat = current;
+            round++;
+            Player p = player;
+            do {
+                if (!p.hasLost()) order.add(p.getId()+1);
+                p = game.getNextPlayerAfter(p);
+            } while (p != null && p != player && order.size() < game.getPlayers().size());
+        }
+        if (threat == null) return;
+        deciding = id;
+        response = ",\"combo_response\":{\"player\":" + threat.player + ",\"title\":" + Look.q(threat.combo.title)
+            + ",\"pending\":" + threat.pending + ",\"round\":" + round + ",\"priority\":" + id + ",\"order\":" + order + "}";
+        for (Seat s : Table.seats) if (s.who() == id) s.interruptPass();
     }
 
     /** Looks at every board while the game stands still. True when the whole table has something new to see. */
     synchronized boolean check(Game game) {
         if (known.isEmpty() || game.isGameOver()) return false;
         int turn = game.getPhaseHandler().getTurn();
-        boolean news = false;
+        Threat news = null;
         Set<String> still = new HashSet<>();
         for (Player p : game.getPlayers()) {
             // Most combos miss their first card, so that settles it quickly.
@@ -105,30 +203,33 @@ final class Combos {
                 String key = p.getId() + ":" + combo.id;
                 still.add(key);
                 Ready r = ready.get(key);
-                if (r != null && (!r.secret || !open)) continue;
+                boolean secret = !open;
+                if (r != null && r.secret == secret) continue;
                 boolean opened = r != null;
                 if (r == null) ready.put(key, r = new Ready(p, combo));
-                r.secret = !open;
+                r.secret = secret;
                 r.number = 0;
                 final Ready mine = r;
                 // Another card that does the same job isn't news.
                 boolean same = ready.values().stream().anyMatch(o -> o != mine && o.player == p && o.secret == mine.secret && o.number > 0 && o.combo.makes.equals(combo.makes) && still.contains(p.getId() + ":" + o.combo.id));
+                // Reassembling the same combo can suppress duplicate log entries,
+                // but the table must still be allowed to respond.
+                if (open && news == null) news = new Threat(p.getId()+1, combo, false);
                 if (same || !opened && told.getOrDefault(key, -1) == turn) continue;
                 told.put(key, turn);
                 r.number = ++numbers;
-                if (open) {
-                    news = true;
-                    Table.story.note(p.getName() + " has a combo in place: " + combo.title);
-                }
+                if (open) Table.story.note(p.getName() + " has a combo in place: " + combo.title);
             }
         }
         ready.keySet().retainAll(still);
-        return news;
+        priority(game, news);
+        return news != null;
     }
 
     /** The combos this seat may know about, with details for those it hasn't heard of yet. */
     synchronized String json(int me, Set<String> heard) {
-        if (ready.isEmpty()) return "";
+        String window = Table.over ? "" : response;
+        if (ready.isEmpty()) return window;
         StringJoiner list = new StringJoiner(",", "[", "]"), lore = new StringJoiner(",", "{", "}");
         for (Ready r : ready.values()) {
             int player = r.player.getId() + 1;
@@ -136,7 +237,7 @@ final class Combos {
             list.add("{\"player\":" + player + ",\"id\":" + Look.q(r.combo.id) + ",\"n\":" + r.number + (r.secret ? ",\"secret\":true" : "") + "}");
             if (heard.add("combo " + r.combo.id)) lore.add(Look.q(r.combo.id) + ":" + r.combo.json);
         }
-        return ",\"combos\":" + list + ",\"lore\":" + lore;
+        return window + ",\"combos\":" + list + ",\"lore\":" + lore;
     }
 
     /**

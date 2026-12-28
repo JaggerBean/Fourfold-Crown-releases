@@ -46,6 +46,7 @@ final class Rewind {
     private Moment asked, agreed;
     private Seat by;
     private long until;
+    private boolean reminded;
     private final Set<Seat> yes = new HashSet<>();
     /** Someone who was turned down can't ask again right away. */
     private final Map<Seat, Long> patience = new HashMap<>();
@@ -82,13 +83,14 @@ final class Rewind {
 
     /** Someone is about to act. Goes back if that was agreed, or remembers this moment. Runs on the game's thread. */
     synchronized void pause(Game game) {
-        if (agreed != null) {
-            back(game);
-            return;
-        }
         PhaseHandler now = game.getPhaseHandler();
         Player acting = now.getPriorityPlayer(), active = now.getPlayerTurn();
         if (now.getTurn() < 1 || acting == null || active == null) return;
+        if (agreed != null) {
+            check();
+            if (agreed != null) back(game);
+            return;
+        }
         boolean fresh = now.getTurn() != turn;
         // Remembering takes a moment itself, so quiet steps only count when a person will stop there, or a computer may play its cards.
         Object here = List.of(now.getTurn(), String.valueOf(now.getPhase()), acting.getId());
@@ -136,32 +138,85 @@ final class Rewind {
 
     /** Someone gave up, or memory is short. Nothing before this can be brought back. */
     synchronized void forget() {
+        boolean voting = asked != null || agreed != null;
         moments.clear();
+        by = null;
+        yes.clear();
         latest = asked = agreed = null;
         recorder = new GameMemento.Recorder();
         stirred = true;
+        if (voting) tell();
     }
 
     private void back(Game game) {
         Moment m = agreed;
         agreed = null;
-        if (!game.getUndoManager().rollbackTo(game, new UndoManager.Mark(m.memento, m.log))) {
-            // Half a rewind can't be trusted, and it has already said why in the log.
-            m.memento.problems.clear();
-            forget();
+        // Restoring can discard the recorder's history. Protect the current position independently.
+        UndoManager undo = game.getUndoManager();
+        UndoManager.Mark before;
+        try {
+            before = undo.markForRollback(game);
+        } catch (RuntimeException e) {
+            e.printStackTrace();
+            before = null;
         }
+        if (before == null || !before.memento().problems.isEmpty() || !m.memento.problems.isEmpty()) {
+            failed(true);
+            return;
+        }
+        PhaseHandler now = game.getPhaseHandler();
+        int originalTurn = now.getTurn();
+        var originalPhase = now.getPhase();
+        Player priority = now.getPriorityPlayer(), active = now.getPlayerTurn();
+        boolean safe;
+        try {
+            // Forge truncates the log even on failure. Keep it intact until success.
+            if (undo.rollbackTo(game, new UndoManager.Mark(m.memento, before.logSize()))
+                    && now.getTurn() == m.turn && now.getPriorityPlayer() != null && now.getPlayerTurn() != null) {
+                game.getGameLog().truncateTo(m.log);
+                restored(game, m);
+                return;
+            }
+            safe = undo.rollbackTo(game, before) && now.getTurn() == originalTurn && now.getPhase() == originalPhase
+                && now.getPriorityPlayer() == priority && now.getPlayerTurn() == active && game.getGameLog().size() == before.logSize();
+        } catch (Throwable e) {
+            // Table's event listener would otherwise swallow this and resume play.
+            e.printStackTrace();
+            safe = false;
+        }
+        failed(safe);
+    }
+
+    private void failed(boolean safe) {
+        String message = safe ? "Rewind failed. Play continues from the current position."
+            : "Rewind failed and the board could not be restored safely. The match has stopped. Please start a new match.";
+        try {
+            forget();
+            for (Seat s : Table.seats) s.say(message);
+            if (safe) {
+                Table.story.note(message);
+                tell();
+            }
+        } finally {
+            // One process hosts one match. An unsafe board must never produce a result.
+            if (!safe) System.exit(1);
+        }
+    }
+
+    private void restored(Game game, Moment m) {
         while (!moments.isEmpty() && moments.peekFirst().id > m.id) moments.removeFirst();
         latest = m;
         turn = game.getPhaseHandler().getTurn();
         place = List.of(turn, String.valueOf(game.getPhaseHandler().getPhase()), game.getPhaseHandler().getPriorityPlayer().getId());
         stirred = false;
+        Table.combos.clearResponse();
+        for (Seat s : Table.seats) s.settled();
         Table.story.turn(m.page, m.label.endsWith("turn begins") ? "The table goes back to when " + m.label : "The table goes back to before " + m.label);
         // This moment is ahead of us again, so it waits for its next label.
         if (!m.label.endsWith("turn begins")) {
             moments.remove(m);
             m.label = null;
         }
-        for (Seat s : Table.seats) s.settled();
     }
 
     // ------------------------------------------------------------ Asking the table
@@ -190,6 +245,7 @@ final class Rewind {
     }
 
     synchronized void answer(Seat who, boolean fine) {
+        check();
         if (asked == null || !who.votes()) return;
         if (fine) yes.add(who);
         else {
@@ -203,11 +259,24 @@ final class Rewind {
 
     /** Called regularly: someone may have left or taken too long. */
     synchronized void check() {
-        if (asked == null) return;
-        if (Table.over || !by.votes() || !moments.contains(asked)) asked = null;
-        else if (System.currentTimeMillis() > until) {
-            asked = null;
-            for (Seat s : Table.seats) s.say("Not everyone answered, so the game goes on.");
+        if (asked == null && agreed == null) return;
+        long now = System.currentTimeMillis();
+        if (Table.over || !by.votes() || !moments.contains(asked == null ? agreed : asked)
+                || agreed != null && !unanimous()) {
+            asked = agreed = null;
+        } else if (now >= until) {
+            String reason = asked == null ? "The rewind timed out waiting for a decision. Play continues."
+                : "Not everyone answered, so the game goes on.";
+            asked = agreed = null;
+            for (Seat s : Table.seats) s.say(reason);
+        } else if (agreed != null) {
+            if (!reminded && now >= until - ANSWER_MS + 1000) {
+                for (Seat s : Table.seats) if (s.asking()) {
+                    s.say("Finish your current decision so the table can go back.");
+                    reminded = true;
+                }
+            }
+            return;
         } else {
             count();
             if (asked != null) return;
@@ -216,11 +285,20 @@ final class Rewind {
     }
 
     private void count() {
-        if (asked == null) return;
-        for (Seat s : Table.seats) if (s.votes() && !yes.contains(s)) return;
+        if (asked == null || !unanimous()) return;
         agreed = asked;
         asked = null;
+        reminded = false;
+        until = System.currentTimeMillis() + ANSWER_MS;
     }
+
+    private boolean unanimous() {
+        for (Seat s : Table.seats) if (waiting(s)) return false;
+        return true;
+    }
+
+    // A dropped connection still reserves a human seat. Only an actual handoff removes its vote.
+    private boolean waiting(Seat s) { return s.needsVote() && !yes.contains(s); }
 
     synchronized boolean due() { return agreed != null; }
 
@@ -233,7 +311,7 @@ final class Rewind {
         String open = "";
         if (asked != null || agreed != null) {
             StringJoiner still = new StringJoiner(",", "[", "]");
-            if (asked != null) for (Seat s : Table.seats) if (s.votes() && !yes.contains(s)) still.add(Integer.toString(s.who()));
+            if (asked != null) for (Seat s : Table.seats) if (waiting(s)) still.add(Integer.toString(s.who()));
             open = ",\"vote\":{\"by\":" + by.who() + ",\"to\":" + Look.q((asked == null ? agreed : asked).label) + ",\"waiting\":" + still + ",\"left\":" + Math.max(0, until - System.currentTimeMillis()) / 1000 + "}";
         }
         return ",\"moments\":" + list + open;

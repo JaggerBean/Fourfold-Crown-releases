@@ -27,6 +27,39 @@ final class Story {
     private final Map<Integer, Integer> mulligans = new HashMap<>();
     private final Set<Integer> sacrificed = new HashSet<>(), out = new HashSet<>();
 
+    /** What each player did, for the summary at the end: damage to players, spells, biggest hit with its card, and when and how they fell. */
+    static final class Deeds {
+        int damage, spells, most, fell;
+        String with = "", how = "";
+
+        Deeds copy() {
+            Deeds d = new Deeds();
+            d.damage = damage;
+            d.spells = spells;
+            d.most = most;
+            d.fell = fell;
+            d.with = with;
+            d.how = how;
+            return d;
+        }
+    }
+
+    private final Map<Integer, Deeds> deeds = new TreeMap<>();
+
+    private Deeds deeds(PlayerView p) { return deeds.computeIfAbsent(p.getId(), k -> new Deeds()); }
+
+    private static Map<Integer, Deeds> copy(Map<Integer, Deeds> all) {
+        Map<Integer, Deeds> out = new TreeMap<>();
+        all.forEach((k, d) -> out.put(k, d.copy()));
+        return out;
+    }
+
+    synchronized String summary() {
+        StringJoiner j = new StringJoiner(",", "{", "}");
+        deeds.forEach((id, d) -> j.add("\"" + (id + 1) + "\":{\"damage\":" + d.damage + ",\"spells\":" + d.spells + ",\"most\":" + d.most + ",\"with\":" + Look.q(d.with) + ",\"fell\":" + d.fell + ",\"how\":" + Look.q(d.how) + "}"));
+        return j.toString();
+    }
+
     private static final class Wound {
         final Set<String> from = new LinkedHashSet<>();
         int amount;
@@ -34,11 +67,11 @@ final class Story {
     }
 
     /** The log as it stood at one moment. */
-    record Page(List<String> lines, int turn, int owner, Map<Integer, Integer> mulligans, Set<Integer> out) { }
+    record Page(List<String> lines, int turn, int owner, Map<Integer, Integer> mulligans, Set<Integer> out, Map<Integer, Deeds> deeds) { }
 
     synchronized Page page() {
         settle();
-        return new Page(List.copyOf(lines), turn, owner, Map.copyOf(mulligans), Set.copyOf(out));
+        return new Page(List.copyOf(lines), turn, owner, Map.copyOf(mulligans), Set.copyOf(out), copy(deeds));
     }
 
     /** Goes back to an earlier page and says so. */
@@ -53,6 +86,8 @@ final class Story {
         mulligans.putAll(page.mulligans);
         out.clear();
         out.addAll(page.out);
+        deeds.clear();
+        deeds.putAll(copy(page.deeds));
         add(why);
     }
 
@@ -210,6 +245,7 @@ final class Story {
         else if (event instanceof GameEventSpellAbilityCast e) {
             CardView host = e.sa().getHostCard();
             String who = e.si() == null || e.si().getActivatingPlayer() == null ? "" : e.si().getActivatingPlayer().getName(), at = e.si() == null ? "" : targets(e.si());
+            if (e.sa().isSpell() && e.si() != null && e.si().getActivatingPlayer() != null) deeds(e.si().getActivatingPlayer()).spells++;
             if (e.sa().isSpell()) line(who + " casts " + name(host) + at);
             else if (e.si() != null && e.si().isTrigger()) {
                 if (at.isEmpty()) {
@@ -224,7 +260,17 @@ final class Story {
         else if (event instanceof GameEventCardSacrificed e) {
             if (e.card() != null) sacrificed.add(e.card().getId());
         } else if (event instanceof GameEventCardDamaged e) hurt(e.card(), e.source(), e.amount(), false);
-        else if (event instanceof GameEventPlayerDamaged e) hurt(e.target(), e.source(), e.amount(), e.combat());
+        else if (event instanceof GameEventPlayerDamaged e) {
+            hurt(e.target(), e.source(), e.amount(), e.combat());
+            if (e.source() != null && e.source().getController() != null && !e.source().getController().equals(e.target())) {
+                Deeds d = deeds(e.source().getController());
+                d.damage += e.amount();
+                if (e.amount() > d.most) {
+                    d.most = e.amount();
+                    d.with = name(e.source());
+                }
+            }
+        }
         else if (event instanceof GameEventPlayerLivesChanged e) life.merge(e.player(), new int[]{e.oldLives(), e.newLives()}, (a, b) -> new int[]{a[0], b[1]});
         else if (event instanceof GameEventPlayerPoisoned e) line(e.receiver().getName() + " gets " + e.amount() + " poison counter" + (e.amount() == 1 ? "" : "s"));
         else if (event instanceof GameEventAttackersDeclared e) {
@@ -252,7 +298,14 @@ final class Story {
         else if (event instanceof GameEventFlipCoin e) {
             if (!e.startingToss()) line("The coin lands " + (e.heads() ? "heads" : "tails"));
         } else if (event instanceof GameEventGameOutcome e) {
-            for (String how : e.outcomeStrings()) line(how);
+            for (String how : e.outcomeStrings()) {
+                line(how);
+                for (var p : game == null ? List.<forge.game.player.Player>of() : game.getRegisteredPlayers()) if (how.startsWith(p.getName() + " ")) {
+                    Deeds d = deeds(p.getView());
+                    d.how = how.substring(p.getName().length() + 1);
+                    if (d.fell == 0 && p.hasLost()) d.fell = turn;
+                }
+            }
         } else if (event instanceof GameEventRandomLog e) line(e.message());
         else if (event instanceof GameEventAddLog e) {
             if (e.message() != null && e.type() != GameLogEntryType.PHASE && e.type() != GameLogEntryType.MANA && e.type() != GameLogEntryType.TURN)
@@ -271,6 +324,9 @@ final class Story {
     /** Called while the game stands still, so nothing stays unwritten for long. */
     synchronized void pause(Iterable<PlayerView> players) {
         settle();
-        for (PlayerView p : players) if (p.getHasLost() && out.add(p.getId())) add(p.getName() + " is out of the game");
+        for (PlayerView p : players) if (p.getHasLost() && out.add(p.getId())) {
+            add(p.getName() + " is out of the game");
+            deeds(p).fell = turn;
+        }
     }
 }

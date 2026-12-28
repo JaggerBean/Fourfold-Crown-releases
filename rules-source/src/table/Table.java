@@ -13,6 +13,7 @@ import forge.game.GameState;
 import forge.game.GameType;
 import forge.game.event.*;
 import forge.game.phase.PhaseType;
+import forge.game.zone.ZoneType;
 import forge.game.player.RegisteredPlayer;
 import forge.gamemodes.match.HostedMatch;
 import forge.gui.GuiBase;
@@ -111,6 +112,7 @@ public final class Table {
                 String[] w = line.split("\t", -1);
                 switch (w[0]) {
                     case "quit" -> System.exit(0);
+                    case "pace" -> speed = Math.max(0.65f, Math.min(4, Float.parseFloat(w[1])));
                     case "speed" -> {
                         speed = Math.max(0.1f, Float.parseFloat(w[1]));
                         // Computer players think harder at normal speed. The fast settings skip the deep search.
@@ -156,7 +158,6 @@ public final class Table {
                             if (person) screens.put(r, seat);
                         }
                         match = new HostedMatch();
-                        match.setStartGameHook(() -> match.getGame().subscribeToEvents(new Pace()));
                         match.setEndGameHook(() -> {
                             over = true;
                             for (Seat s : seats) s.now();
@@ -207,6 +208,15 @@ public final class Table {
         }
     }
 
+    /** Listens from the moment the first seat opens, so the log and the count of mulligans include the opening hands. */
+    static synchronized void attend() {
+        if (match.getGame() == null || match.getGame() == heard) return;
+        heard = match.getGame();
+        heard.subscribeToEvents(pace);
+    }
+
+    private static Game heard;
+    static final Pace pace = new Pace();
     static final Story story = new Story();
     static final Rewind rewind = new Rewind();
     static final Combos combos = new Combos();
@@ -335,13 +345,59 @@ public final class Table {
     /** Slows the game down enough to follow. It runs on the game's own thread, so everything waits with it. */
     static final class Pace {
         private boolean hurt;
+        private boolean castAbility, resolvedAbility, repeatedResolution;
 
-        private void hold(int ms) {
+        // A stack can fill before anything resolves. Give both the first cast and its
+        // first result time to read, then shorten the rest until play needs a decision.
+        synchronized void reset() {
+            castAbility = resolvedAbility = repeatedResolution = false;
+        }
+
+        synchronized int castDelay(boolean spell) {
+            if (spell) {
+                reset();
+                return 950;
+            }
+            int ms = castAbility ? 110 : 800;
+            castAbility = true;
+            return ms;
+        }
+
+        synchronized int resolveDelay(boolean spell, boolean fizzled) {
+            if (spell || fizzled) {
+                reset();
+                return 260;
+            }
+            repeatedResolution = resolvedAbility;
+            resolvedAbility = true;
+            return repeatedResolution ? 80 : 260;
+        }
+
+        synchronized int damageDelay() { return repeatedResolution ? 95 : 520; }
+
+        int phaseDelay(PhaseType phase) {
+            reset();
+            return switch (phase) {
+                case UPKEEP, DRAW, END_OF_TURN -> 40;
+                case MAIN1, MAIN2 -> 65;
+                default -> 0;
+            };
+        }
+
+        // The last staggered lunge reaches its target at 455 ms. Even on very
+        // fast, let first strike land before normal combat uses the same actors.
+        static long waitMillis(int ms, float rate, boolean firstStrike) {
+            return Math.max(firstStrike ? 520L : 0L, (long) (ms / rate));
+        }
+
+        private void hold(int ms) { hold(ms, false); }
+
+        private void hold(int ms, boolean firstStrike) {
             for (Seat s : seats) s.now();
             // Clicks also raise events. Only the game itself should wait.
             if (Thread.currentThread().getName().startsWith("Game") && speed < 50) {
                 try {
-                    Thread.sleep((long) (ms / speed));
+                    Thread.sleep(waitMillis(ms, speed, firstStrike));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -358,28 +414,48 @@ public final class Table {
                 story.hear(event);
                 rewind.hear(event);
                 if (event instanceof GameEventSpellAbilityCast e) {
-                    boolean own = e.sa().getHostCard() != null && e.si() != null && !e.si().isAbility();
-                    hold(own ? 950 : 800);
+                    hold(castDelay(e.sa().isSpell()));
                 } else if (event instanceof GameEventSpellResolved e) {
-                    if (e.hasFizzled()) all("fizzle", "\"name\":" + Look.q(e.spell().getHostCard().getCurrentState().getName()));
-                    hold(260);
-                } else if (event instanceof GameEventLandPlayed) hold(420);
-                else if (event instanceof GameEventAttackersDeclared e) {
+                    if (e.hasFizzled()) {
+                        var card = e.spell().getHostCard();
+                        all("fizzle", "\"card\":" + Look.id(card) + ",\"name\":" + Look.q(card.getCurrentState().getName()));
+                    }
+                    hold(resolveDelay(e.spell().isSpell(), e.hasFizzled()));
+                } else if (event instanceof GameEventCardSacrificed e && e.card() != null) {
+                    all("departure", "\"card\":" + Look.id(e.card()) + ",\"reason\":\"sacrifice\"");
+                } else if (event instanceof GameEventCardChangeZone e && e.card() != null && e.from() != null
+                        && e.to() != null && e.to().zoneType() == ZoneType.Graveyard) {
+                    var zone = e.from().zoneType();
+                    if (zone == ZoneType.Library || zone == ZoneType.Hand)
+                        all("departure", "\"card\":" + Look.id(e.card()) + ",\"reason\":\"" + (zone == ZoneType.Hand ? "discard" : "mill") + "\"");
+                } else if (event instanceof GameEventLandPlayed) {
+                    reset();
+                    hold(420);
+                } else if (event instanceof GameEventAttackersDeclared e) {
                     if (!e.attackersMap().isEmpty()) hold(750);
                 } else if (event instanceof GameEventBlockersDeclared e) {
                     if (e.blockers().values().stream().anyMatch(b -> !b.isEmpty())) hold(750);
                 } else if (event instanceof GameEventCardDamaged e) {
                     hurt = true;
-                    all("hurt", "\"card\":" + Look.id(e.card()) + ",\"from\":" + Look.id(e.source()) + ",\"amount\":" + e.amount());
+                    // Forge reports combat on player hits only. For cards sample the live
+                    // phase here, before the next view (which may already omit the dead).
+                    Game game = match.getGame();
+                    PhaseType phase = game.getPhaseHandler().getPhase();
+                    boolean combat = (phase == PhaseType.COMBAT_DAMAGE || phase == PhaseType.COMBAT_FIRST_STRIKE_DAMAGE)
+                        && game.getStack().isEmpty() && e.source() != null && (e.source().isAttacking() || e.source().isBlocking());
+                    all("hurt", "\"card\":" + Look.id(e.card()) + ",\"from\":" + Look.id(e.source()) + ",\"amount\":" + e.amount() + ",\"combat\":" + combat);
                 } else if (event instanceof GameEventPlayerDamaged e) {
                     hurt = true;
                     all("hurt", "\"player\":" + Look.id(e.target()) + ",\"from\":" + Look.id(e.source()) + ",\"amount\":" + e.amount() + ",\"combat\":" + e.combat());
                 } else if (event instanceof GameEventRollDie e) all("die", "\"sides\":" + e.sides() + ",\"result\":" + e.result());
                 else if (event instanceof GameEventFlipCoin e) {
                     if (!e.startingToss()) all("coin", "\"heads\":" + e.heads());
-                } else if (event instanceof GameEventTurnBegan) hold(850);
-                else if (event instanceof GameEventTurnPhase e) {
-                    if (e.phase() == PhaseType.UPKEEP || e.phase() == PhaseType.DRAW || e.phase() == PhaseType.MAIN1 || e.phase() == PhaseType.MAIN2 || e.phase() == PhaseType.END_OF_TURN) hold(110);
+                } else if (event instanceof GameEventTurnBegan) {
+                    reset();
+                    hold(850);
+                } else if (event instanceof GameEventTurnPhase e) {
+                    int delay = phaseDelay(e.phase());
+                    if (delay > 0) hold(delay);
                 } else if (event instanceof GameEventPlayerPriority) {
                     boolean own = Thread.currentThread().getName().startsWith("Game");
                     if (own) settle();
@@ -387,13 +463,14 @@ public final class Table {
                         story.pause(match.getGame().getView().getPlayers());
                         if (own) {
                             rewind.pause(match.getGame());
-                            // Everyone gets a moment to read it before play goes on.
-                            if (combos.check(match.getGame())) hold(1800);
+                            // Real priority now holds play until each person acts.
+                            combos.check(match.getGame());
                         }
                     }
                     if (hurt) {
                         hurt = false;
-                        hold(520);
+                        Game game = match.getGame();
+                        hold(damageDelay(), game != null && game.getPhaseHandler().getPhase() == PhaseType.COMBAT_FIRST_STRIKE_DAMAGE);
                     }
                 }
             } catch (Throwable t) {

@@ -49,8 +49,9 @@ final class Seat extends AbstractGuiGame {
     private String text = "", okLabel = "", cancelLabel = "";
     private boolean okOn, cancelOn;
     private CardView subject;
-    private volatile Input current;
-    private volatile int turnstile;
+    // Publish the number and the exact Forge input together. A queued click belongs to both.
+    record Prompt(int number, Input input) { }
+    private volatile Prompt current = new Prompt(0, null);
     private Object pressed;
     private int priced;
     private final Map<Integer, String> prices = new ConcurrentHashMap<>();
@@ -68,8 +69,11 @@ final class Seat extends AbstractGuiGame {
     private volatile boolean abandoned, backedOut;
     /** A prompt that needs this person is up. */
     private volatile boolean busy;
-    // Spells with several modes ask for them one at a time.
-    private int modeCard, modePrompt, modeCount;
+    // Spells with several modes ask for them one at a time. A new chance to act starts a new count.
+    private int modeCard, modePrompt, modeCount, chances;
+    private String modesPicked = "";
+    /** The card this person has just said yes to, so its cost isn't asked about again. */
+    private volatile int agreed;
     /** The card that was refused for want of mana. Playing it again goes ahead. */
     private int shortOf;
 
@@ -104,7 +108,8 @@ final class Seat extends AbstractGuiGame {
     boolean empty() { return gone; }
     String name() { return name; }
     /** Has a say in what the whole table does. */
-    boolean votes() { return !gone && !away && !out && me != null && !me.getHasLost(); }
+    boolean needsVote() { return !gone && !out && me != null && !me.getHasLost(); }
+    boolean votes() { return !away && needsVote(); }
     void say(String text) { if (!gone) Table.send(number, "notice", "\"text\":" + Look.q(text)); }
 
     private Player body() { return Table.match.getGame().getRegisteredPlayers().get(number - 1); }
@@ -179,7 +184,7 @@ final class Seat extends AbstractGuiGame {
         synchronized (this) {
             known.clear();
             replies.clear();
-            current = null;
+            current = new Prompt(current.number + 1, null);
             pressed = null;
             conceding = abandoned = backedOut = away = false;
             gone = false;
@@ -206,16 +211,11 @@ final class Seat extends AbstractGuiGame {
         later();
     }
 
-    /** The table is going back, so whatever is being decided here no longer matters. The game moves on to where it can turn around. */
+    /** Wake priority for a rewind. Pending choices must finish with the player's own answer. */
     void stepAside() {
-        if (!Table.rewind.due()) return;
-        if (open != null) replies.add(new String[]{"back", ""});
-        else if (stopped()) clicks.execute(() -> {
-            if (!Table.rewind.due() || !stopped()) return;
-            Input asked = hand().getInputQueue().getInput();
-            if (asked instanceof InputPassPriority chance) chance.restartPrompt();
-            else if (asked instanceof InputAttack || asked instanceof InputBlock) hand().getInputQueue().clearInputs();
-            else release();
+        if (!Table.rewind.due() || open != null || !stopped()) return;
+        if (hand().getInputQueue().getInput() instanceof InputPassPriority chance) clicks.execute(() -> {
+            if (Table.rewind.due() && open == null && Table.quiet() && waiting(hand(), chance)) chance.restartPrompt();
         });
     }
 
@@ -226,6 +226,10 @@ final class Seat extends AbstractGuiGame {
 
     boolean asking() { return !gone && !out && !Table.over && (busy || open != null); }
     int who() { return me == null ? 0 : Look.id(me); }
+
+    void interruptPass() {
+        if (!gone && hand() != null) hand().getYieldController().setAutoPassUntilEndOfTurn(false);
+    }
 
     /** Prompt, buttons and board change separately. Wait for them to settle, then send one picture. */
     void later() {
@@ -265,9 +269,12 @@ final class Seat extends AbstractGuiGame {
         }
         if (gone) return;
         final Input input = out ? null : asked;
-        if (input != current) {
-            current = input;
-            turnstile++;
+        if (input != current.input) {
+            current = new Prompt(current.number + 1, input);
+            if (input instanceof InputPassPriority) {
+                chances++;
+                agreed = 0;
+            }
             pressed = null;
             shortOf = 0;
         }
@@ -290,11 +297,11 @@ final class Seat extends AbstractGuiGame {
             Look look = new Look(this, known);
             Selection s = getSelection();
             StringBuilder b = new StringBuilder(look.board(g, me));
-            b.append(",\"n\":").append(turnstile).append(",\"input\":").append(Look.q(input == null ? "" : name(input)));
+            b.append(",\"n\":").append(current.number).append(",\"input\":").append(Look.q(input == null ? "" : name(input)));
             if (input != null) {
-                if (input instanceof InputPassPriority && priced != turnstile) {
+                if (input instanceof InputPassPriority && priced != current.number) {
                     // Working out costs touches the game, so it waits its turn with the clicks, while the game waits for this seat.
-                    priced = turnstile;
+                    priced = current.number;
                     clicks.execute(() -> {
                         if (!waiting(c, input) || !Table.quiet()) return;
                         price(c);
@@ -303,6 +310,7 @@ final class Seat extends AbstractGuiGame {
                 }
                 b.append(",\"text\":").append(Look.q(Look.clean(text, subject))).append(",\"ok\":").append(Look.q(okOn ? okLabel : "")).append(",\"cancel\":").append(Look.q(cancelOn ? cancelLabel : ""));
                 b.append(",\"undo\":").append(c.canUndoLastAction());
+                if (optional(input)) b.append(",\"optional\":true");
                 CardView about = subject == null && input instanceof InputConfirm ? asker(input) : subject;
                 if (about != null) b.append(",\"subject\":").append(look.card(about));
                 b.append(",\"min\":").append(s.min()).append(",\"max\":").append(s.max());
@@ -364,11 +372,11 @@ final class Seat extends AbstractGuiGame {
             }
             return true;
         }
-        if (input instanceof InputPassPriority && !full) {
+        if (input instanceof InputPassPriority && !full && !Table.combos.responding(who())) {
             StackItemView top = g.peekStack();
             // Your own spells resolve by themselves. Other people's wait only if you could answer.
             if (top != null && (me.equals(top.getActivatingPlayer()) || !me.hasAvailableActions())) key = input;
-        } else if (input instanceof InputPayMana && autoPay && okOn) key = text + okLabel;
+        } else if (input instanceof InputPayMana && autoPay && okOn && !optional(input)) key = text + okLabel;
         else if (input instanceof InputConfirm && text.contains("won the coin toss")) key = input;
         else if (input instanceof InputSelectEntitiesFromList && text.contains("won the coin toss")) {
             if (input == pressed) return true;
@@ -385,11 +393,24 @@ final class Seat extends AbstractGuiGame {
         return true;
     }
 
+    /** A cost that comes up while something resolves, such as Rhystic Study's. Paying it is a choice, so it is never paid without asking. */
+    private boolean optional(Input input) {
+        return input instanceof InputPayMana && hand().getGame().getStack().isResolving() && (subject == null || agreed != Look.id(subject));
+    }
+
+    private static final java.util.regex.Pattern COST = java.util.regex.Pattern.compile("Pay Mana Cost:\\s*(\\{.*\\})");
+
+    private void settleUp(boolean pays) {
+        var cost = COST.matcher(text);
+        if (optional(hand().getInputQueue().getInput()) && subject != null && cost.find())
+            Table.story.note(name + (pays ? " pays " : " doesn't pay ") + cost.group(1) + " for " + subject.getCurrentState().getName());
+    }
+
     /** Where Arena would stop: your main phases, after blocks, when you are attacked, and just before your turn. */
     @Override
     public boolean isUiSetToSkipPhase(PlayerView turn, PhaseType phase) {
         if (gone) return true;
-        if (full) return false;
+        if (full || Table.combos.responding(who())) return false;
         boolean acts = me.hasAvailableActions();
         int step = Look.step(phase);
         if (turn.equals(me)) {
@@ -456,9 +477,9 @@ final class Seat extends AbstractGuiGame {
         }
     }
 
-    private void plan(int id) {
+    private void plan(int id, Input input) {
         PlayerControllerHuman c = hand();
-        if (!waiting(c, c.getInputQueue().getInput())) return;
+        if (!waiting(c, input)) return;
         Card card = card(id);
         if (card == null) return;
         Player p = c.getPlayer();
@@ -561,33 +582,95 @@ final class Seat extends AbstractGuiGame {
             replies.add(new String[]{"leave", ""});
             return;
         }
+        Prompt prompt = open == null ? current : null;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150);
         clicks.execute(() -> {
             try {
-                for (int i = 0; i < 40 && !Table.quiet(); i++) Thread.sleep(25);
+                if (gone || out || conceding) return;
+                switch (w[1]) {
+                    case "auto", "full", "stops", "state" -> { } // No game mutation.
+                    case "plan" -> {
+                        // Hover previews should never hold up an actual click.
+                        if (prompt == null || prompt != current || !(prompt.input instanceof InputPassPriority) || !Table.quiet()) return;
+                        plan(Integer.parseInt(w[2]), prompt.input);
+                        return;
+                    }
+                    default -> {
+                        int at = 2 + NEEDS.getOrDefault(w[1], 0);
+                        if (w.length > at) origin.set(Integer.parseInt(w[at]));
+                        else if (prompt != null) origin.set(prompt.number);
+                        if (!ready(w, prompt, deadline)) return;
+                        // Passing priority does not break a run of triggered abilities.
+                        if (!(prompt.input instanceof InputPassPriority && w[1].equals("ok"))) Table.pace.reset();
+                    }
+                }
                 click(w);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
             } catch (Throwable t) {
                 t.printStackTrace();
                 refuse("");
+            } finally {
+                origin.remove();
             }
         });
     }
 
-    void refuse(String why) { Table.send(number, "refused", "\"text\":" + Look.q(why)); }
+    // Only associate a refusal with the command being processed on this thread.
+    private final ThreadLocal<Integer> origin = new ThreadLocal<>();
+    void refuse(String why) {
+        Integer n = origin.get();
+        Table.send(number, "refused", "\"text\":" + Look.q(why) + (n == null ? "" : ",\"n\":" + n));
+    }
+
+    /** A batch can select several cards in one prompt. Never carry it across a prompt change. */
+    private boolean ready(String[] w, Prompt prompt, long deadline) throws InterruptedException {
+        int at = 2 + NEEDS.getOrDefault(w[1], 0);
+        boolean matches = prompt != null && prompt.input != null
+                && (w.length <= at || Integer.parseInt(w[at]) == prompt.number) && switch (w[1]) {
+            case "attack", "retreat" -> prompt.input instanceof InputAttack;
+            case "block", "unblock" -> prompt.input instanceof InputBlock;
+            case "end" -> prompt.input instanceof InputPassPriority;
+            case "mana" -> prompt.input instanceof InputPayMana;
+            default -> true;
+        };
+        while (matches && prompt == current && open == null && !Table.over) {
+            if (gone || out || conceding) return false;
+            if (Table.quiet()) {
+                if (waiting(hand(), prompt.input) && prompt == current) return true;
+                break;
+            }
+            // Count time spent behind other clicks too, so a burst only waits once for a busy worker.
+            if (System.nanoTime() - deadline >= 0) {
+                refuse("Still finishing the last action. Please try again.");
+                later();
+                return false;
+            }
+            Thread.sleep(5);
+        }
+        refuse("That choice has changed. Check the current prompt.");
+        later();
+        return false;
+    }
 
     private void click(String[] w) {
         PlayerControllerHuman c = hand();
         switch (w[1]) {
-            // The number says which prompt was on screen, so a late double click can't answer the next one.
             case "ok" -> {
-                if (stale(w)) return;
+                Input asked = c.getInputQueue().getInput();
+                if (asked instanceof InputConfirm) agreed = subject != null ? Look.id(subject) : asker(asked) == null ? 0 : Look.id(asker(asked));
+                settleUp(true);
                 c.selectButtonOk();
             }
             case "cancel" -> {
-                if (stale(w)) return;
+                settleUp(false);
                 c.selectButtonCancel();
             }
             case "end" -> {
-                if (stale(w)) return;
+                if (Table.combos.responding(who())) {
+                    refuse("A combo needs your decision. Respond or pass.");
+                    return;
+                }
                 c.getYieldController().setAutoPassUntilEndOfTurn(true);
                 if (c.getInputQueue().getInput() instanceof InputPassPriority) c.selectButtonOk();
             }
@@ -597,9 +680,9 @@ final class Seat extends AbstractGuiGame {
                 else if (!tapped) Table.story.unsay(me.getName());
             }
             case "card" -> {
-                if (w.length > 3 && Integer.parseInt(w[3]) != turnstile || !waiting(c, c.getInputQueue().getInput())) return;
-                CardView v = view(w[2]);
-                if (v != null && short_(c, card(Integer.parseInt(w[2])))) return;
+                Card selected = card(Integer.parseInt(w[2]));
+                CardView v = selected == null ? null : selected.getView();
+                if (v != null && short_(c, selected)) return;
                 String before = text;
                 if (v == null || !c.selectCard(v, null, null)) {
                     // Taking back a target also counts as "not selected". Only speak up when something was wrong.
@@ -608,12 +691,17 @@ final class Seat extends AbstractGuiGame {
                     else if (text.equals(before)) refuse("");
                 }
             }
-            case "player" -> c.selectPlayer(player(w[2]), null);
+            case "player" -> {
+                PlayerView target = player(w[2]);
+                if (target == null) refuse("That player isn't available.");
+                else c.selectPlayer(target, null);
+            }
             case "item" -> {
                 for (StackItemView s : getGameView().getStack()) if (Look.id(s) == Integer.parseInt(w[2]) || s.getSourceCard() != null && Look.id(s.getSourceCard()) == Integer.parseInt(w[2])) {
                     c.selectStackItem(s);
                     return;
                 }
+                refuse("That item is no longer on the stack.");
             }
             // attack <p:player or c:card> <attackers>
             case "attack" -> {
@@ -642,7 +730,6 @@ final class Seat extends AbstractGuiGame {
                 if (!c.selectCard(guard, null, null)) refuse("That creature can't block it.");
             }
             case "mana" -> c.useMana(w[2].equals("C") ? (byte) forge.card.mana.ManaAtom.COLORLESS : forge.card.MagicColor.fromName(w[2]));
-            case "plan" -> plan(Integer.parseInt(w[2]));
             case "auto" -> autoPay = w[2].equals("1");
             case "full" -> full = w[2].equals("1");
             case "stops" -> {
@@ -678,8 +765,6 @@ final class Seat extends AbstractGuiGame {
         return true;
     }
 
-    private boolean stale(String[] w) { return w.length > 2 && Integer.parseInt(w[2]) != turnstile; }
-
     private static void read(Set<Integer> into, String list) {
         into.clear();
         for (String s : list.split(",")) if (!s.isBlank()) into.add(Integer.parseInt(s));
@@ -691,6 +776,7 @@ final class Seat extends AbstractGuiGame {
     private String question(String type, String title, CardView about, String fallback, Function<Look, String> body) {
         final int n;
         if (gone || out || conceding || abandoned) return fallback;
+        Table.pace.reset();
         synchronized (this) {
             n = ++questions;
         }
@@ -709,7 +795,6 @@ final class Seat extends AbstractGuiGame {
             while (!gone && !conceding) {
                 String[] r = replies.take();
                 if (r[0].equals("swap")) Table.swap();
-                if (r[0].equals("back") && Table.rewind.due()) break;
                 if (r[0].equals(Integer.toString(n))) return r[1];
             }
         } catch (InterruptedException stopped) {
@@ -756,7 +841,9 @@ final class Seat extends AbstractGuiGame {
     }
 
     private boolean yes(String title, CardView about, String yes, String no) {
-        return ask("confirm", title, about, List.of(yes, no), 1, 1, null).get(0).equals(yes);
+        boolean fine = ask("confirm", title, about, List.of(yes, no), 1, 1, null).get(0).equals(yes);
+        if (fine && about != null) agreed = Look.id(about);
+        return fine;
     }
 
     @Override
@@ -882,17 +969,21 @@ final class Seat extends AbstractGuiGame {
 
     /** One mode of a spell. Before the first one is picked the spell can still be taken back. */
     private <T> List<T> modes(String title, CardView about, List<T> from, int min, int max) {
-        if (modeCard != about.getId() || modePrompt != turnstile) modeCount = 0;
+        if (modeCard != about.getId() || modePrompt != chances) {
+            modeCount = 0;
+            modesPicked = "";
+        }
         modeCard = about.getId();
-        modePrompt = turnstile;
+        modePrompt = chances;
         Card spell = card(Look.id(about));
         boolean back = modeCount++ == 0 && min == 1 && spell != null && spell.isInZones(List.of(ZoneType.Stack, ZoneType.Hand, ZoneType.Command)) && spell.getManaCost().getCMC() > 0;
-        List<T> picked = ask(back ? "mode" : "choose", title + "\n" + ordinal(about, modeCount), about, from, back ? 0 : min, max, null);
+        List<T> picked = ask(back ? "mode" : "choose", title + "\n" + ordinal(about, modeCount) + (modesPicked.isEmpty() ? "" : "\nSo far: " + modesPicked), about, from, back ? 0 : min, max, null);
         if (picked.isEmpty() && back && !conceding && !gone && !out) {
             backedOut = false;
             abandoned = true;
             return new ArrayList<>(from.subList(0, 1));
         }
+        for (T one : picked) if (one instanceof SpellAbilityView s) modesPicked += (modesPicked.isEmpty() ? "" : " ") + Look.clean(s.getDescription(), about);
         return picked.isEmpty() && min > 0 ? new ArrayList<>(from.subList(0, 1)) : picked;
     }
 
@@ -961,7 +1052,7 @@ final class Seat extends AbstractGuiGame {
 
     // ------------------------------------------------------------ Everything that changes the picture
 
-    @Override public void openView(TrackableCollection<PlayerView> mine) { me = mine.iterator().next(); setCurrentPlayer(me); }
+    @Override public void openView(TrackableCollection<PlayerView> mine) { me = mine.iterator().next(); setCurrentPlayer(me); Table.attend(); }
     @Override public void showPromptMessage(PlayerView p, String m, CardView c) { text = m == null ? "" : m; subject = c; later(); }
     @Override public void updateButtons(PlayerView p, String a, String b, boolean x, boolean y, boolean focus) { okLabel = a; cancelLabel = b; okOn = x; cancelOn = y; later(); }
     @Override public void setSelection(Selection s) { super.setSelection(s); later(); }
