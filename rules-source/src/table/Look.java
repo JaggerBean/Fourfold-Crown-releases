@@ -251,7 +251,20 @@ final class Look {
         Set<Integer> used = new HashSet<>();
         for (PlayerView p : g.getPlayers()) for (CardView c : copy(p.getBattlefield())) used.add(id(c));
         List<StackItemView> stack = new ArrayList<>();
-        for (StackItemView s : g.getStack()) stack.add(s);
+        for (StackItemView s : g.getStack()) {
+            // Forge can publish the permanent before removing its resolving
+            // spell. Filter before numbering so the next item stays on top.
+            // Abilities on that permanent are separate, live stack items.
+            CardView source = s.getSourceCard();
+            if (!s.isAbility() && !s.isTrigger() && source != null && used.contains(id(source))) continue;
+            stack.add(s);
+        }
+        // Each stack instance has its own X, even when several share a source.
+        Map<Integer, Integer> chosenX = new HashMap<>();
+        if (!stack.isEmpty()) for (var entry : g.getGame().getStack()) {
+            Integer x = entry.getSpellAbility().getXManaCostPaid();
+            if (x != null) chosenX.put(entry.getId(), x);
+        }
         int top = 0, topOwner = 0;
         for (int i = 0; i < stack.size(); i++) {
             StackItemView s = stack.get(i);
@@ -265,6 +278,9 @@ final class Look {
                 if (part.getTargetStackItems() != null) for (StackItemView t : part.getTargetStackItems()) aim.add(q("c:" + (ability(t) || t.getSourceCard() == null ? id(t) : id(t.getSourceCard()))));
             }
             String more = ",\"seq\":" + (stack.size() - i) + ",\"aim\":" + aim + ",\"item\":" + s.getId();
+            Integer x = chosenX.get(s.getId());
+            if (x != null && source != null && !source.isFaceDown() && seat.mayView(source))
+                more += ",\"x\":" + x;
             if (ability(s)) {
                 more += ",\"ability\":" + q(brief(clean(s.getText(), source))) + ",\"triggered\":" + s.isTrigger();
                 if (source != null && seat.mayView(source)) more += ",\"source_id\":" + id(source);
