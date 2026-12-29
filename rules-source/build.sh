@@ -8,7 +8,7 @@ win() { cygpath -w "$1" 2>/dev/null || echo "$1"; }
 tmp=$(mktemp -d)
 jar=$(ls "$forge"/forge-gui-desktop-*-jar-with-dependencies.jar)
 export PATH="${JDK:+$JDK/bin:}$PATH"
-javac --release 17 -Xlint:none -cp "$(win "$jar")" -d "$(win "$tmp")" "$here"/src/table/*.java
+javac --release 17 -Xlint:none -cp "$(win "$jar")" -sourcepath "$(win "$here/src")" -d "$(win "$tmp")" "$here"/src/table/*.java
 jar --create --file "$(win "$out/table.jar")" -C "$(win "$tmp")" .
 rm -rf "$out/source"; mkdir -p "$out/source"; cp -r "$here/src" "$here/build.sh" "$out/source/"; cp "$here/NOTICE.txt" "$here/brackets.txt" "$out/"; cp "$here/brackets.txt" "$out/source/"
 list() { java -Djava.awt.headless=true -cp "$(win "$out/table.jar")$([ -n "$WINDIR" ] && echo ';' || echo ':')$(win "$out/forge.jar")" table.Index "$(win "$out")"; rm -rf "$out/data" "$out/engine.log" "$out/forge.profile.properties"; }

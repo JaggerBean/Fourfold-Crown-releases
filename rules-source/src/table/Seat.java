@@ -287,7 +287,8 @@ final class Seat extends AbstractGuiGame {
             });
             if (!backedOut) return;
         }
-        if (input != null && press(c, input, g)) return;
+        LifePayment life = LifePayment.read(input);
+        if (input != null && press(c, input, g, life)) return;
         if (busy != (input != null)) {
             busy = input != null;
             Table.others(this);
@@ -311,6 +312,9 @@ final class Seat extends AbstractGuiGame {
                 b.append(",\"text\":").append(Look.q(Look.clean(text, subject))).append(",\"ok\":").append(Look.q(okOn ? okLabel : "")).append(",\"cancel\":").append(Look.q(cancelOn ? cancelLabel : ""));
                 b.append(",\"undo\":").append(c.canUndoLastAction());
                 if (optional(input)) b.append(",\"optional\":true");
+                if (life != null) b.append(",\"lifePayment\":{\"reserved\":").append(life.reserved())
+                        .append(",\"available\":").append(life.available())
+                        .append(",\"blocked\":").append(life.symbol() && !life.available()).append('}');
                 CardView about = subject == null && input instanceof InputConfirm ? asker(input) : subject;
                 if (about != null) b.append(",\"subject\":").append(look.card(about));
                 b.append(",\"min\":").append(s.min()).append(",\"max\":").append(s.max());
@@ -360,7 +364,7 @@ final class Seat extends AbstractGuiGame {
     // ------------------------------------------------------------ Passing for you when there is nothing to decide
 
     /** Presses the obvious button. Returns true when it did, since the picture is about to change. */
-    private boolean press(PlayerControllerHuman c, Input input, GameView g) {
+    private boolean press(PlayerControllerHuman c, Input input, GameView g, LifePayment life) {
         Object key = null;
         if (abandoned && cancelOn && !(input instanceof InputPassPriority)) {
             if (input != pressed) {
@@ -376,7 +380,8 @@ final class Seat extends AbstractGuiGame {
             StackItemView top = g.peekStack();
             // Your own spells resolve by themselves. Other people's wait only if you could answer.
             if (top != null && (me.equals(top.getActivatingPlayer()) || !me.hasAvailableActions())) key = input;
-        } else if (input instanceof InputPayMana && autoPay && okOn && !optional(input)) key = text + okLabel;
+        } else if (input instanceof InputPayMana && autoPay && okOn && !optional(input)
+                && (life == null || !life.available())) key = text + okLabel;
         else if (input instanceof InputConfirm && text.contains("won the coin toss")) key = input;
         else if (input instanceof InputSelectEntitiesFromList && text.contains("won the coin toss")) {
             if (input == pressed) return true;
@@ -694,7 +699,10 @@ final class Seat extends AbstractGuiGame {
             case "player" -> {
                 PlayerView target = player(w[2]);
                 if (target == null) refuse("That player isn't available.");
-                else c.selectPlayer(target, null);
+                else {
+                    if (target.equals(me)) LifePayment.refreshPlan(c.getInputQueue().getInput());
+                    c.selectPlayer(target, null);
+                }
             }
             case "item" -> {
                 for (StackItemView s : getGameView().getStack()) if (Look.id(s) == Integer.parseInt(w[2]) || s.getSourceCard() != null && Look.id(s.getSourceCard()) == Integer.parseInt(w[2])) {
@@ -729,7 +737,10 @@ final class Seat extends AbstractGuiGame {
                 c.selectCard(view(w[3]), null, null);
                 if (!c.selectCard(guard, null, null)) refuse("That creature can't block it.");
             }
-            case "mana" -> c.useMana(w[2].equals("C") ? (byte) forge.card.mana.ManaAtom.COLORLESS : forge.card.MagicColor.fromName(w[2]));
+            case "mana" -> {
+                LifePayment.refreshPlan(c.getInputQueue().getInput());
+                c.useMana(w[2].equals("C") ? (byte) forge.card.mana.ManaAtom.COLORLESS : forge.card.MagicColor.fromName(w[2]));
+            }
             case "auto" -> autoPay = w[2].equals("1");
             case "full" -> full = w[2].equals("1");
             case "stops" -> {
@@ -746,6 +757,8 @@ final class Seat extends AbstractGuiGame {
     private boolean short_(PlayerControllerHuman c, Card card) {
         if (!(c.getInputQueue().getInput() instanceof InputPassPriority) || card == null || card.isLand() || !autoPay || shortOf == card.getId() + 1 || card.isInZone(ZoneType.Battlefield)) return false;
         for (CardView v : getSelection().actionable()) if (v.getId() == card.getId()) return false;
+        // A mana-only estimate can reject a legal cast before Forge asks how to pay.
+        if (LifePayment.hasAlternative(card.getManaCost(), c.getPlayer())) return false;
         if (card.getAllPossibleAbilities(c.getPlayer(), true).isEmpty()) return false;
         boolean[] payable = {false};
         Player p = c.getPlayer();
