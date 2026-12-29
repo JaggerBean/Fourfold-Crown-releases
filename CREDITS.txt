@@ -68,3 +68,14 @@ From https://scryfall.com, fetched by each player's own copy of the game. Card p
 
 Combos
 From Commander Spellbook (https://commanderspellbook.com), asked for one deck at a time by whoever runs the match. Commander Spellbook is not affiliated with this project.
+
+Legend desktop menu
+Pre-existing menu study artwork and sleeved card renders in assets/legend use Magic: The Gathering artwork copyright Wizards of the Coast.
+EB Garamond and DM Sans are licensed under the SIL Open Font License 1.1.
+See assets/ui/OFL-EBGaramond.txt and assets/ui/OFL-DMSans.txt.
+
+Windows commander portraits
+BiRefNet by ZhengPeng, using the BiRefNet_lite 512 ONNX export by shozebDev.
+https://huggingface.co/shozebDev/birefnet-lite-512-onnx
+Microsoft ONNX Runtime 1.24.3. Both components use the MIT license.
+See rules/portraits/birefnet-license.txt, ort-license.txt and ThirdPartyNotices.txt in the Windows package.

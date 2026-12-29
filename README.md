@@ -8,11 +8,17 @@ Open [OneStop](https://github.com/JaggerBean/OneStop-releases/releases/latest), 
 
 **Already playing Fourfold Crown?** Close the game and update it in OneStop. If you installed it manually, run the new installer under the same Windows account. Your decks, settings, and progress carry over. Search for **Stackbreaker** in the Start menu after the update.
 
+## Install on Mac
+
+On an Apple Silicon Mac, download [Stackbreaker for Mac](https://github.com/JaggerBean/Fourfold-Crown-releases/releases/latest/download/Stackbreaker-macOS-arm64.zip), unzip it, and move Stackbreaker to Applications. Quit the game before replacing an older copy.
+
 ## Playing with friends
 
-1. Open **Decks**, choose **Import a deck**, and paste a list or pick one under **Ready-made decks**.
-2. Choose **Play**, then **Play online**.
-3. One person chooses **Create lobby** and sends the code to the others, who type it in and choose **Join**.
+1. Open **Decks** to select a deck. **Manage decks** opens your library, where you can import a list or pick a ready-made deck.
+2. Choose **Play**. The host selects **Host a table**, chooses **Create lobby**, and shares the code.
+3. Everyone else pastes the code into **Join with a code** and presses Enter. You can also choose **Browse open tables** to see public games.
+
+Choose **Practice** for solo play or computer opponents. Choose **Local** to host or join on the same network.
 
 If someone loses their connection, their seat is kept for five minutes and the game reconnects by itself. A computer can fill in meanwhile, and friends can join a match that has already started with the same code.
 
